@@ -1,0 +1,31 @@
+{
+  "name": "liferaft-worker",
+  "version": "0.1.0",
+  "description": "Liferaft's backup engine: dumps a Supabase Postgres database with exact row counts and restore-drills the copy, counting every row.",
+  "license": "FSL-1.1-MIT",
+  "type": "module",
+  "main": "dist/src/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.23.1",
+    "typescript": "~5.9",
+    "vitest": "^4.1.12"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SaschaHeyer/liferaft-backup.git",
+    "directory": "worker"
+  },
+  "homepage": "https://github.com/SaschaHeyer/liferaft-backup#readme"
+}

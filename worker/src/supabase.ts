@@ -1,0 +1,143 @@
+import { randomBytes } from 'node:crypto'
+/**
+ * The Supabase Management API calls behind "Connect with Supabase" (OAuth, PKCE). Per run, the worker:
+ *   1. refreshes the access token (the refresh token rotates and is stored again, KMS-encrypted),
+ *   2. creates a temporary login role through  POST /v1/projects/{ref}/database/query: a random name and password,
+ *      BYPASSRLS + pg_read_all_data (the same grants as the manual SQL connect), VALID UNTIL ttl. Postgres checks
+ *      VALID UNTIL only at login, so a dump that started in time runs to the end. Not the CLI's
+ *      /cli/login-role {"read_only": true}: that role has no USAGE on the auth schema, so dumping auth.users fails
+ *      with "permission denied for schema auth" (seen on the first live OAuth backup, 2026-12-04),
+ *   3. reads the pooler host:  GET /v1/projects/{ref}/config/database/pooler,
+ *   4. dumps, then drops the role again through the same query endpoint.
+ * No database password is ever stored.
+ */
+export const API = process.env.SUPABASE_API_URL || 'https://api.supabase.com'
+
+export interface OAuthTokens {
+  access_token: string
+  refresh_token: string
+  expires_in?: number
+}
+
+export interface LoginRole {
+  role: string
+  password: string
+  ttl_seconds: number
+}
+
+type Fetch = typeof fetch
+
+async function call<T>(f: Fetch, path: string, init: RequestInit, what: string): Promise<T> {
+  const r = await f(`${API}${path}`, init)
+  const text = await r.text()
+  if (!r.ok) throw new Error(`Supabase ${what} failed: HTTP ${r.status} ${text.slice(0, 200).replace(/"(password|access_token|refresh_token)"\s*:\s*"[^"]*"/g, '"$1":"…"')}`)
+  return (text ? JSON.parse(text) : {}) as T
+}
+
+const basic = (id: string, secret: string) => `Basic ${Buffer.from(`${id}:${secret}`).toString('base64')}`
+
+export function refreshTokens(o: { clientId: string; clientSecret: string; refreshToken: string; fetch?: Fetch }): Promise<OAuthTokens> {
+  return call<OAuthTokens>(
+    o.fetch ?? fetch,
+    '/v1/oauth/token',
+    {
+      method: 'POST',
+      headers: { authorization: basic(o.clientId, o.clientSecret), 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: o.refreshToken }).toString(),
+    },
+    'token refresh',
+  )
+}
+
+export function exchangeCode(o: { clientId: string; clientSecret: string; code: string; verifier: string; redirectUri: string; fetch?: Fetch }): Promise<OAuthTokens> {
+  return call<OAuthTokens>(
+    o.fetch ?? fetch,
+    '/v1/oauth/token',
+    {
+      method: 'POST',
+      headers: { authorization: basic(o.clientId, o.clientSecret), 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code: o.code, code_verifier: o.verifier, redirect_uri: o.redirectUri }).toString(),
+    },
+    'code exchange',
+  )
+}
+
+const bearer = (token: string) => ({ authorization: `Bearer ${token}`, accept: 'application/json' })
+
+const ROLE_TTL_SECONDS = 600
+
+function query<T = unknown>(token: string, ref: string, sql: string, f: Fetch, what: string): Promise<T> {
+  return call<T>(
+    f,
+    `/v1/projects/${encodeURIComponent(ref)}/database/query`,
+    { method: 'POST', headers: { ...bearer(token), 'content-type': 'application/json' }, body: JSON.stringify({ query: sql }) },
+    what,
+  )
+}
+
+/** Name and password are hex only, so they are safe as a bare identifier and a quoted literal. */
+export function loginRoleSql(role: string, password: string, validUntil: Date): string {
+  if (!/^liferaft_run_[0-9a-f]+$/.test(role) || !/^[0-9a-f]+$/.test(password)) throw new Error('unexpected role name or password')
+  return `create role ${role} with login password '${password}' bypassrls valid until '${validUntil.toISOString()}'; grant pg_read_all_data to ${role};`
+}
+
+export async function createLoginRole(token: string, ref: string, f: Fetch = fetch, now: () => number = Date.now): Promise<LoginRole> {
+  const role = `liferaft_run_${randomBytes(6).toString('hex')}`
+  const password = randomBytes(24).toString('hex')
+  await query(token, ref, loginRoleSql(role, password, new Date(now() + ROLE_TTL_SECONDS * 1000)), f, 'login role')
+  return { role, password, ttl_seconds: ROLE_TTL_SECONDS }
+}
+
+export async function deleteLoginRole(token: string, ref: string, role: string, f: Fetch = fetch): Promise<void> {
+  if (!/^liferaft_run_[0-9a-f]+$/.test(role)) throw new Error('unexpected role name')
+  await query(token, ref, `drop role if exists ${role};`, f, 'login role delete')
+}
+
+export interface PoolerConfig {
+  database_type?: string
+  db_host: string
+  db_port: number
+  db_name: string
+  db_user: string
+  pool_mode?: string
+}
+
+/** The session-mode pooler (port 5432) of the primary database: pg_dump needs a session for its snapshot. */
+export async function poolerHost(token: string, ref: string, f: Fetch = fetch): Promise<{ host: string; port: number; database: string }> {
+  const list = await call<PoolerConfig[]>(f, `/v1/projects/${encodeURIComponent(ref)}/config/database/pooler`, { headers: bearer(token) }, 'pooler config')
+  const p = list.find((x) => (x.database_type ?? 'PRIMARY') === 'PRIMARY') ?? list[0]
+  if (!p) throw new Error('Supabase returned no pooler for this project')
+  // The config lists the transaction-mode port (6543); session mode is 5432 on the same host.
+  return { host: p.db_host, port: p.pool_mode === 'session' ? p.db_port : 5432, database: p.db_name || 'postgres' }
+}
+
+export interface SupabaseProject {
+  id: string
+  ref?: string
+  name: string
+  region: string
+  organization_id?: string
+}
+
+export function listProjects(token: string, f: Fetch = fetch): Promise<SupabaseProject[]> {
+  return call<SupabaseProject[]>(f, '/v1/projects', { headers: bearer(token) }, 'project list')
+}
+
+interface ApiKey {
+  name?: string
+  type?: string | null
+  api_key?: string | null
+}
+
+/**
+ * The key the Storage copy uses, read for one run and never stored: the project's secret key (sb_secret_…), else the
+ * legacy service_role key. Needs the secrets:read scope.
+ */
+export async function storageSecretKey(token: string, ref: string, f: Fetch = fetch): Promise<string> {
+  const keys = await call<ApiKey[]>(f, `/v1/projects/${encodeURIComponent(ref)}/api-keys?reveal=true`, { headers: bearer(token) }, 'API keys')
+  const secret = keys.find((k) => k.type === 'secret' && k.api_key?.startsWith('sb_secret_'))?.api_key
+  const legacy = keys.find((k) => k.name === 'service_role' && k.api_key?.startsWith('eyJ'))?.api_key
+  const key = secret || legacy
+  if (!key) throw new Error('Supabase returned no secret key for this project. Create one under Project Settings › API Keys')
+  return key
+}
