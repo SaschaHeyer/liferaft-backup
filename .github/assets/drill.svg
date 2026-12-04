@@ -1,22 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="412" viewBox="0 0 760 412" role="img" aria-label="Output of a real liferaft dump and drill run: 6,141 rows in 8 tables, all of them came back">
-<rect width="760" height="412" rx="12" fill="#14212b"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="429" viewBox="0 0 920 429" role="img" aria-label="Output of a real liferaft dump and drill run: 6,141 rows in 8 tables, all of them came back">
+<rect width="920" height="429" rx="12" fill="#14212b"/>
 <circle cx="24" cy="22" r="6" fill="#f2541b"/><circle cx="44" cy="22" r="6" fill="#ffc93c"/><circle cx="64" cy="22" r="6" fill="#1f6b5a"/>
-<g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" xml:space="preserve">
-<text x="20" y="52" fill="#ffc93c">$ liferaft dump -o backup.sql.gz</text>
-<text x="20" y="72" fill="#fff4e6">6,141 rows in 8 tables from Postgres 17.12, 0.1 MB in 0.1 s</text>
-<text x="20" y="92" fill="#fff4e6">Counts and dump share one snapshot.</text>
-<text x="20" y="112" fill="#fff4e6">Wrote backup.sql.gz and backup.manifest.json. Check it restores: liferaft drill backup.sql.gz</text>
-<text x="20" y="132" fill="#fff4e6"></text>
-<text x="20" y="152" fill="#ffc93c">$ liferaft drill backup.sql.gz</text>
-<text x="20" y="172" fill="#b7b0a6">Table                     Backup      Restored  Check</text>
-<text x="20" y="192" fill="#fff4e6">auth.users                   240           240  <tspan fill="#7fd1b0">match</tspan></text>
-<text x="20" y="212" fill="#fff4e6">public.Odd &quot;Name&quot;              3             3  <tspan fill="#7fd1b0">match</tspan></text>
-<text x="20" y="232" fill="#fff4e6">public.customers             500           500  <tspan fill="#7fd1b0">match</tspan></text>
-<text x="20" y="252" fill="#fff4e6">public.events_2026           628           628  <tspan fill="#7fd1b0">match</tspan></text>
-<text x="20" y="272" fill="#fff4e6">public.events_2027           372           372  <tspan fill="#7fd1b0">match</tspan></text>
-<text x="20" y="292" fill="#fff4e6">public.invoices            4,321         4,321  <tspan fill="#7fd1b0">match</tspan></text>
-<text x="20" y="312" fill="#fff4e6">storage.buckets                2             2  <tspan fill="#7fd1b0">match</tspan></text>
-<text x="20" y="332" fill="#fff4e6">storage.objects               75            75  <tspan fill="#7fd1b0">match</tspan></text>
-<text x="20" y="352" fill="#fff4e6"></text>
-<text x="20" y="372" fill="#7fd1b0">PASSED: 6,141 rows. All of them came back. (0.9 s)</text>
+<g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" style="white-space:pre">
+<text x="20" y="54" fill="#ffc93c" xml:space="preserve">$ liferaft dump -o backup.sql.gz</text>
+<text x="20" y="75" fill="#fff4e6" xml:space="preserve">6,141 rows in 8 tables from Postgres 17.12, 0.1 MB in 0.1 s</text>
+<text x="20" y="96" fill="#fff4e6" xml:space="preserve">Counts and dump share one snapshot.</text>
+<text x="20" y="117" fill="#fff4e6" xml:space="preserve">Wrote backup.sql.gz and backup.manifest.json. Check it restores: liferaft drill backup.sql.gz</text>
+<text x="20" y="138" fill="#fff4e6" xml:space="preserve"></text>
+<text x="20" y="159" fill="#ffc93c" xml:space="preserve">$ liferaft drill backup.sql.gz</text>
+<text x="20" y="180" fill="#b7b0a6" xml:space="preserve">Table                     Backup      Restored  Check</text>
+<text x="20" y="201" fill="#fff4e6" xml:space="preserve">auth.users                   240           240  <tspan fill="#7fd1b0">match</tspan></text>
+<text x="20" y="222" fill="#fff4e6" xml:space="preserve">public.Odd &quot;Name&quot;              3             3  <tspan fill="#7fd1b0">match</tspan></text>
+<text x="20" y="243" fill="#fff4e6" xml:space="preserve">public.customers             500           500  <tspan fill="#7fd1b0">match</tspan></text>
+<text x="20" y="264" fill="#fff4e6" xml:space="preserve">public.events_2026           628           628  <tspan fill="#7fd1b0">match</tspan></text>
+<text x="20" y="285" fill="#fff4e6" xml:space="preserve">public.events_2027           372           372  <tspan fill="#7fd1b0">match</tspan></text>
+<text x="20" y="306" fill="#fff4e6" xml:space="preserve">public.invoices            4,321         4,321  <tspan fill="#7fd1b0">match</tspan></text>
+<text x="20" y="327" fill="#fff4e6" xml:space="preserve">storage.buckets                2             2  <tspan fill="#7fd1b0">match</tspan></text>
+<text x="20" y="348" fill="#fff4e6" xml:space="preserve">storage.objects               75            75  <tspan fill="#7fd1b0">match</tspan></text>
+<text x="20" y="369" fill="#fff4e6" xml:space="preserve"></text>
+<text x="20" y="390" fill="#7fd1b0" xml:space="preserve">PASSED: 6,141 rows. All of them came back. (0.9 s)</text>
 </g></svg>

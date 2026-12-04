@@ -107,7 +107,7 @@ the counts and the dump.
 
 A real run against a Supabase-shaped test database:
 
-<img src=".github/assets/drill.svg" alt="liferaft dump and drill output: 6,141 rows in 8 tables, every table matches" width="760">
+<img src=".github/assets/drill.svg" alt="liferaft dump and drill output: 6,141 rows in 8 tables, every table matches" width="920">
 
 ```text
 $ liferaft drill backup.sql.gz
@@ -121,7 +121,7 @@ public.invoices            4,321         4,321  match
 storage.buckets                2             2  match
 storage.objects               75            75  match
 
-PASSED: 6,141 rows. All of them came back. (1.0 s)
+PASSED: 6,141 rows. All of them came back. (0.9 s)
 ```
 
 ## How it works
