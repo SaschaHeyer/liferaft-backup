@@ -24,6 +24,10 @@ create function public.handle_new_user() returns trigger language plpgsql securi
 begin insert into public.profiles (id, email) values (new.id, new.email); return new; end $$;
 create trigger on_auth_user_created after insert on auth.users for each row execute function public.handle_new_user();
 insert into public.profiles select id, email from auth.users;
+alter table auth.users add column phone text;
+update auth.users set phone = '+4915' || substr(md5(email), 1, 8), encrypted_password = 'prod-hash-' || md5(email), raw_user_meta_data = raw_user_meta_data || jsonb_build_object('full_name', 'Real Person ' || email);
+create table auth.identities (id uuid primary key default gen_random_uuid(), user_id uuid not null references auth.users(id), provider text not null, identity_data jsonb not null);
+insert into auth.identities (user_id, provider, identity_data) select id, 'email', jsonb_build_object('sub', id, 'email', email, 'name', 'Real Person ' || email) from auth.users;
 `
 
 /**
@@ -46,6 +50,8 @@ create schema storage authorization supabase_storage_admin;
 create schema extensions;
 set role supabase_auth_admin;
 create table auth.users (id uuid primary key default gen_random_uuid(), email text unique, encrypted_password text, created_at timestamptz not null default now(), raw_user_meta_data jsonb, is_anonymous boolean not null default false);
+alter table auth.users add column phone text;
+create table auth.identities (id uuid primary key default gen_random_uuid(), user_id uuid not null references auth.users(id), provider text not null, identity_data jsonb not null);
 create table auth.schema_migrations (version text primary key);
 insert into auth.schema_migrations values ('20250101000000');
 create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
@@ -228,7 +234,7 @@ run('restore into an empty Supabase-like project', () => {
     expect(m.secrets.get('p1')!.restore).toBeNull()
     expect(m.projects.get('u1/p1')!.running).toBeNull()
     const mail = m.mails.at(-1)!.mail
-    expect(mail.subject).toMatch(/^Restored copy of .* into restore-target: 6,381 rows, 75 files, 1 function$/)
+    expect(mail.subject).toMatch(/^Restored copy of .* into restore-target: 6,621 rows, 75 files, 1 function$/)
     expect(mail.text).toContain('STRIPE_KEY')
     expect(mail.text).not.toContain('sk_live')
     await target.end()
@@ -247,6 +253,70 @@ run('restore into an empty Supabase-like project', () => {
     expect(calls.some((c) => c.includes('/cli/login-role'))).toBe(false)
     expect((await target.query('select count(*)::int as n from auth.users')).rows).toEqual([{ n: 1 }])
     expect(m.mails.at(-1)!.mail.subject).toBe('Action needed: restore into busy did not finish (harbor-crm-prod)')
+    await target.end()
+  }, 300_000)
+
+  it('staging copy: personal data is masked before it reaches the target, and no original email, name, phone or password hash is there', async () => {
+    const target = await freshTarget('t3')
+    const calls: string[] = []
+    const a = api({ target, db: 't3', calls, deployed: [] })
+    const { m, b } = await backedUp('b3', a.f)
+    expect(b.columns?.some((c) => c.schema === 'public' && c.table === 'profiles' && c.name === 'email' && c.type === 'text')).toBe(true)
+    const sc = new pg.Client({ ...src.client, host: '127.0.0.1' })
+    await sc.connect()
+    const someId = (await sc.query<{ id: string }>(`select id from auth.users order by email limit 1`)).rows[0].id
+    await sc.end()
+    m.secrets.set('p1', {
+      ...m.secrets.get('p1')!,
+      restore: {
+        runId: '2026-12-04T04-00-00Z-restore',
+        backupRunId: b.id,
+        ref: DST,
+        name: 'staging',
+        refreshEnc: enc('rt'),
+        by: 'dev@example.com',
+        at: Date.now(),
+        staging: {
+          skipFiles: true,
+          columns: [
+            { schema: 'public', table: 'profiles', column: 'email', mask: 'email' },
+            { schema: 'public', table: 'customers', column: 'name', mask: 'name' },
+            { schema: 'public', table: 'customers', column: 'notes', mask: 'redact' },
+            // Does not fit (a date can't hold an email): reported, nothing else changes.
+            { schema: 'public', table: 'invoices', column: 'issued_on', mask: 'email' },
+          ],
+        },
+      },
+    })
+    const r = await runRestore('u1', 'p1', m.deps)
+    await a.close()
+    expect(r.error).toBeUndefined()
+    expect(r.status).toBe('ok')
+    const q = async (s: string) => (await target.query(s)).rows
+    // Not one original email, name, phone number or production password hash anywhere in the target.
+    const tables = (await q(`select quote_ident(n.nspname) || '.' || quote_ident(c.relname) as k from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind = 'r' and n.nspname in ('public', 'auth', 'storage')`)) as { k: string }[]
+    for (const t of tables) {
+      const hits = await q(`select count(*)::int as n from ${t.k} x where x::text ~ '(user[0-9]+@example\\.com|Real Person|prod-hash|\\+4915)'`)
+      expect(hits, t.k).toEqual([{ n: 0 }])
+    }
+    expect(await q(`select count(*)::int as n from auth.users where email !~ '^user\\+[0-9a-f]{12}@example\\.com$' or phone is not null or encrypted_password !~ '^\\$2a\\$10\\$'`)).toEqual([{ n: 0 }])
+    // Ids are kept, so foreign keys and RLS by user id still work.
+    expect(await q(`select count(*)::int as n from auth.users where id = '${someId}'`)).toEqual([{ n: 1 }])
+    expect(await q(`select count(*)::int as n from public.profiles p join auth.users u on u.id = p.id`)).toEqual([{ n: 240 }])
+    expect(await q(`select count(*)::int as n from public.customers where name !~ '^Person [0-9a-f]{6}$' or notes <> '[redacted]'`)).toEqual([{ n: 0 }])
+    expect(await q(`select count(*)::int as n from auth.identities where identity_data->>'email' !~ '^user\\+' or identity_data ? 'name'`)).toEqual([{ n: 0 }])
+    // Files left out by choice, buckets there.
+    expect(await q(`select count(*)::int as n from storage.objects`)).toEqual([{ n: 0 }])
+    expect(await q(`select count(*)::int as n from storage.buckets`)).toEqual([{ n: 2 }])
+    const st = r.restore!.staging!
+    expect(st.skipFiles).toBe(true)
+    expect(st.masked.join('\n')).toMatch(/auth\.users \(240 users\): email → user\+<hash>@example\.com; password hash → random unusable hash/)
+    expect(st.masked).toContain('public.profiles.email (240 rows): user+<hash>@example.com')
+    expect(st.masked.some((x) => /public\.invoices\.issued_on: a email mask does not fit a date/.test(x))).toBe(true)
+    const mail = m.mails.at(-1)!.mail
+    expect(mail.subject).toMatch(/^Staging copy of .* in staging: [\d,]+ rows, personal data masked$/)
+    expect(mail.text).toContain('public.customers.notes (500 rows): [redacted]')
+    expect(mail.text).not.toMatch(/user[0-9]+@example\.com|Real Person/)
     await target.end()
   }, 300_000)
 })

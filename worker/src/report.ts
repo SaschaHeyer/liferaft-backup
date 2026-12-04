@@ -1,5 +1,5 @@
 import { fmt } from './manifest.js'
-import { gbText, type EgressEstimate, type RunDoc } from './model.js'
+import { gbText, type EgressEstimate, type RestoreReport, type RunDoc } from './model.js'
 
 /**
  * The emails the worker sends: the drill report and run failures. Same look as the account emails (api/src/emails.ts):
@@ -357,6 +357,14 @@ export function egressMail(o: { projectName: string; projectId: string; estimate
   return { subject, html, text }
 }
 
+/** "167 rows in Supabase's own tables (auth.schema_migrations, storage.migrations) were not copied: the new project has its own." */
+export function notCopiedLine(r: Pick<RestoreReport, 'notCopied'>): string {
+  const n = r.notCopied ?? []
+  if (!n.length) return ''
+  const rows = n.reduce((s, t) => s + t.rows, 0)
+  return `${fmt(rows)} ${rows === 1 ? 'row' : 'rows'} in Supabase's own tables (${n.map((t) => `${t.schema}.${t.name}`).join(', ')}) were not copied: the new project has its own.`
+}
+
 /** After a restore into another Supabase project: what came back, and the secrets to set. */
 export function restoreMail(o: { projectName: string; projectId: string; run: RunDoc; appUrl: string }): Mail {
   const r = o.run.restore!
@@ -368,7 +376,9 @@ export function restoreMail(o: { projectName: string; projectId: string; run: Ru
   const secretsLine = r.secrets.length ? `Set these Edge Function secrets in ${r.targetName} (Edge Functions › Secrets): ${r.secrets.join(', ')}. Liferaft never stores their values.` : ''
   const fnText = `${fmt(r.functions.deployed)} ${r.functions.deployed === 1 ? 'function' : 'functions'}`
   if (o.run.status === 'ok') {
-    const subject = `Restored copy of ${date} into ${r.targetName}: ${fmt(r.restoredRows)} rows, ${fmt(r.files.uploaded)} files, ${fnText}`
+    const subject = r.staging
+      ? `Staging copy of ${date} in ${r.targetName}: ${fmt(r.restoredRows)} rows, personal data masked`
+      : `Restored copy of ${date} into ${r.targetName}: ${fmt(r.restoredRows)} rows, ${fmt(r.files.uploaded)} files, ${fnText}`
     const todo = [
       ...(r.secrets.length ? [`Set these Edge Function secrets in ${esc(r.targetName)} (Edge Functions › Secrets): <b>${esc(r.secrets.join(', '))}</b>. Liferaft never stores their values.`] : []),
       'Point your app at the new project’s URL and API keys.',
@@ -387,7 +397,9 @@ export function restoreMail(o: { projectName: string; projectId: string; run: Ru
           ['Edge Functions', `${fmt(r.functions.deployed)} deployed`],
           ['Took', dur(o.run.durationMs ?? 0)],
         ]),
+        ...(notCopiedLine(r) ? [p(esc(notCopiedLine(r)), `font-size:14px;color:${C.soft};`)] : []),
         steps(todo),
+        ...(r.staging ?[p(`<b>Masked before anything reached ${esc(r.targetName)}:</b>`), `<ul style="margin:0 0 18px;padding-left:20px;font-size:14px;line-height:1.5;color:${C.ink};">${r.staging.masked.map((m) => `<li>${esc(m)}</li>`).join('')}</ul>`] : []),
         ...r.notes.map((n) => p(esc(n), `font-size:14px;color:${C.soft};`)),
       ],
       button: { label: 'See every table', url },
@@ -400,7 +412,9 @@ export function restoreMail(o: { projectName: string; projectId: string; run: Ru
       `Rows: ${fmt(r.restoredRows)} in ${r.tables.length} tables, all matching`,
       `Storage files: ${r.files.uploaded} uploaded`,
       `Edge Functions: ${r.functions.deployed} deployed`,
+      ...(notCopiedLine(r) ? [notCopiedLine(r)] : []),
       ...(secretsLine ? ['', secretsLine] : []),
+      ...(r.staging ?['', `Masked before anything reached ${r.targetName}:`, ...r.staging.masked.map((m) => `- ${m}`)] : []),
       ...r.notes.map((n) => `Note: ${n}`),
       '',
       `See every table: ${url}`,

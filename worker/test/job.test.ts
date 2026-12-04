@@ -195,10 +195,10 @@ run('the job: backup then drill, as the scheduler runs it', () => {
     const b = await runBackup('u1', 'p7', m.deps)
     await api.close()
     expect(b.status, b.error).toBe('ok')
-    expect(b.functions).toMatchObject({ count: 2, failed: 0, secrets: 2 })
+    expect(b.functions).toMatchObject({ count: 2, failed: 0, secrets: 1 })
     expect(calls.filter((c) => c.includes('/body'))).toHaveLength(2)
     const p = m.projects.get('u1/p7')!
-    expect(p.edgeFunctions).toMatchObject({ count: 2, slugs: ['hello', 'stripe-webhook'], secrets: ['STRIPE_SECRET_KEY', 'SUPABASE_URL'], failed: 0 })
+    expect(p.edgeFunctions).toMatchObject({ count: 2, slugs: ['hello', 'stripe-webhook'], secrets: ['STRIPE_SECRET_KEY'], failed: 0 })
     const stored = await m.walk()
     expect(stored.filter((s) => s.includes('/functions/'))).toHaveLength(3)
     // Secret values never reach the bucket, the run or the project.

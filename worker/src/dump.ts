@@ -7,7 +7,7 @@ import { pipeline } from 'node:stream/promises'
 import { createGzip } from 'node:zlib'
 import pg from 'pg'
 import { clientConfig, parseConn, pgEnv, scrub } from './conn.js'
-import { countRows, EXCLUDED_SCHEMAS, listTables, type Manifest } from './manifest.js'
+import { countRows, EXCLUDED_SCHEMAS, listTables, type ColumnInfo, type Manifest } from './manifest.js'
 import { binDir } from './pgbin.js'
 
 export interface DumpOptions {
@@ -72,6 +72,13 @@ export async function dumpDatabase(o: DumpOptions): Promise<DumpResult> {
     }
     const tables = await countRows(client, await listTables(client))
     const extensions = (await client.query<{ name: string; schema: string }>(`select e.extname as name, n.nspname as schema from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname <> 'plpgsql' order by 1`)).rows
+    const listed = new Set(tables.map((t) => `${t.schema}.${t.name}`))
+    const columns = (
+      await client.query<ColumnInfo>(
+        `select table_schema as schema, table_name as "table", column_name as name, data_type as type, is_nullable = 'YES' as nullable
+           from information_schema.columns where table_schema not in ('auth', 'storage') order by table_schema, table_name, ordinal_position`,
+      )
+    ).rows.filter((c) => listed.has(`${c.schema}.${c.table}`))
 
     const hash = createHash('sha256')
     let bytes = 0
@@ -113,6 +120,7 @@ export async function dumpDatabase(o: DumpOptions): Promise<DumpResult> {
       excludedSchemas: EXCLUDED_SCHEMAS,
       tables,
       extensions,
+      columns,
       totalRows: tables.reduce((s, t) => s + t.rows, 0),
       bytes,
       rawBytes,

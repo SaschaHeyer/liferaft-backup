@@ -7,7 +7,8 @@
  * Times are epoch milliseconds.
  */
 import type { DrillTable } from './drill.js'
-import type { TableCount } from './manifest.js'
+import type { ColumnInfo, TableCount } from './manifest.js'
+import type { StagingSpec } from './staging.js'
 
 export type Tier = 'free' | 'solo' | 'agency'
 
@@ -166,6 +167,8 @@ export interface RunDoc {
   sha256?: string
   /** backup: biggest tables first, at most 300 */
   tableCounts?: TableCount[]
+  /** backup: columns outside auth and storage (at most 5000), to choose what a staging copy masks */
+  columns?: ColumnInfo[]
   files?: { files: number; copied: number; skipped: number; bytes: number; failed: number }
   /** backup: Edge Functions copied with it (manifest = object path of functions/<stamp>/manifest.json) */
   functions?: { count: number; bytes: number; failed: number; secrets: number; manifest?: string; error?: string }
@@ -198,6 +201,8 @@ export interface RestoreRequest {
   name: string
   /** KMS ciphertext of the refresh token of the authorization that reaches the target */
   refreshEnc: string
+  /** a staging copy (Agency): personal data masked in the scratch copy before anything is written to the target */
+  staging?: StagingSpec
   /** email of whoever started it */
   by: string
   at: number
@@ -222,6 +227,10 @@ export interface RestoreReport {
   secrets: string[]
   /** where the step that could not run says why (e.g. a missing permission) */
   notes: string[]
+  /** staging copy: exactly what was masked or left out before anything reached the target */
+  staging?: { masked: string[]; skipFiles: boolean }
+  /** Supabase-managed tables of the copy whose rows are not copied because the target has its own (e.g. auth.schema_migrations) */
+  notCopied?: { schema: string; name: string; rows: number }[]
 }
 
 export interface AccessEntry {

@@ -23,6 +23,15 @@ export const EXCLUDED_SCHEMAS = [
   'vault',
 ]
 
+export interface ColumnInfo {
+  schema: string
+  table: string
+  name: string
+  /** information_schema data_type, e.g. "text", "character varying", "uuid", "jsonb" */
+  type: string
+  nullable: boolean
+}
+
 export interface TableCount {
   schema: string
   name: string
@@ -42,6 +51,8 @@ export interface Manifest {
   tables: TableCount[]
   /** Extensions of the source (not plpgsql), so a restore into a new project can create them first. Missing on older copies. */
   extensions?: { name: string; schema: string }[]
+  /** Columns of every table outside auth and storage (for choosing what a staging copy masks). Missing on older copies. */
+  columns?: ColumnInfo[]
   totalRows: number
   /** of the .sql.gz file */
   bytes: number

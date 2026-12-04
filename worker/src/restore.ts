@@ -5,13 +5,14 @@ import { join } from 'node:path'
 import pg from 'pg'
 import { clientConfig, pgEnv, scrub, type ConnInfo } from './conn.js'
 import { cleanError, loadIntoScratch, psqlErrors, type DrillTable } from './drill.js'
-import { deployFunction, listFunctions, type FunctionsManifest } from './functions.js'
+import { deployFunction, isCustomSecret, listFunctions, type FunctionsManifest } from './functions.js'
 import { EXCLUDED_SCHEMAS, qualified, quoteIdent, tableKey, type Manifest } from './manifest.js'
 import type { JobDeps } from './job.js'
 import { objectPrefix, stamp, type RestoreReport, type RunDoc } from './model.js'
 import { run as runBin } from './pgbin.js'
 import { restoreMail } from './report.js'
 import { startScratch } from './scratch.js'
+import { maskScratch } from './staging.js'
 import { createWriteLoginRole, deleteWriteLoginRoles, isScopeError, poolerHost, query, reconnectHint, refreshTokens, storageSecretKey } from './supabase.js'
 
 /**
@@ -261,13 +262,27 @@ export async function runRestore(uid: string, pid: string, deps: JobDeps): Promi
     await deps.download(backup.object, file)
     const manifest = await deps.readJson<Manifest>(backup.object.replace(/\.sql\.gz$/, '.manifest.json'))
     const actual = await sha256(file)
+    report.notCopied = manifest.tables.filter((t) => DATA_SKIPPED.includes(tableKey(t)) && tableKey(t) !== 'storage.objects' && t.rows > 0).map((t) => ({ schema: t.schema, name: t.name, rows: t.rows }))
     if (actual !== manifest.sha256) throw new Error(`The stored copy does not match its checksum (expected ${manifest.sha256.slice(0, 12)}…, got ${actual.slice(0, 12)}…)`)
     const s = await startScratch(Math.floor(manifest.serverVersionNum / 10000), deps.log)
     let files: { data: string; schema: string; extras: string }
     let objects: ObjectRow[]
+    let expected: Map<string, number> | undefined
     try {
       const loaded = await loadIntoScratch(s, file)
       try {
+        // Staging copy: personal data is masked here, in the worker's scratch copy, before anything is dumped for
+        // the target. The target only ever receives masked rows.
+        if (req.staging) {
+          const m = await maskScratch(loaded.client, req.staging)
+          report.staging = { masked: [...m.masked, ...m.skipped], skipFiles: req.staging.skipFiles }
+          expected = new Map()
+          for (const t of manifest.tables) {
+            const ok = (await loaded.client.query<{ ok: boolean }>(`select to_regclass($1) is not null as ok`, [qualified(t)])).rows[0].ok
+            if (ok) expected.set(tableKey(t), Number((await loaded.client.query<{ n: string }>(`select count(*)::text as n from ${qualified(t)}`)).rows[0].n))
+          }
+          await deps.access(uid, pid, { at: now(), actor: 'worker', action: 'staging mask', detail: `Masked personal data in the worker's scratch copy before writing to ${target}: ${m.masked.length} masks applied` })
+        }
         files = await restoreFiles({ bin: s.bin, env: loaded.env, client: loaded.client, dir })
         objects = await copyObjects(loaded.client)
       } finally {
@@ -298,10 +313,12 @@ export async function runRestore(uid: string, pid: string, deps: JobDeps): Promi
     // 4. Storage files: uploaded through the target's Storage API, then owner and metadata set back.
     const fileBase = `${objectPrefix(uid, pid)}files/`
     const stored = new Set((await deps.objectSizes(fileBase).catch(() => [])).map((o) => o.name.slice(fileBase.length)))
-    const toUpload = objects!.filter((o) => stored.has(`${o.bucket_id}/${o.name}`))
+    const skipFiles = !!req.staging?.skipFiles
+    const toUpload = skipFiles ? [] : objects!.filter((o) => stored.has(`${o.bucket_id}/${o.name}`))
     report.files.listed = objects!.length
     report.files.available = toUpload.length
-    if (objects!.length && !toUpload.length) report.notes.push(`The copy lists ${objects!.length} Storage files, but Liferaft holds none of them (Storage file copies were off), so only the buckets were restored.`)
+    if (skipFiles && objects!.length) report.notes.push(`Storage files left out as chosen for this staging copy (${objects!.length} in the copy); the buckets were created.`)
+    else if (objects!.length && !toUpload.length) report.notes.push(`The copy lists ${objects!.length} Storage files, but Liferaft holds none of them (Storage file copies were off), so only the buckets were restored.`)
     if (toUpload.length) {
       let key = ''
       try {
@@ -338,7 +355,7 @@ export async function runRestore(uid: string, pid: string, deps: JobDeps): Promi
     // 5. Edge Functions.
     if (backup.functions?.manifest) {
       const fm = await deps.readJson<FunctionsManifest>(backup.functions.manifest)
-      report.secrets = fm.secrets
+      report.secrets = fm.secrets.filter(isCustomSecret)
       const list = fm.functions.filter((x) => x.object)
       report.functions.stored = list.length
       for (const fn of list) {
@@ -370,7 +387,7 @@ export async function runRestore(uid: string, pid: string, deps: JobDeps): Promi
     try {
       await client.query('set role postgres').catch(() => undefined)
       if (report.files.uploaded) await restoreObjectFields(client, toUpload)
-      const counts = await countTarget(client, manifest, report.files.available)
+      const counts = await countTarget(client, manifest, report.files.available, expected)
       report.tables = counts
       report.expectedRows = counts.reduce((n, t) => n + t.expected, 0)
       report.restoredRows = counts.reduce((n, t) => n + (t.restored ?? 0), 0)
@@ -447,7 +464,7 @@ async function restoreObjectFields(client: pg.Client, rows: ObjectRow[]) {
  * target may hold rows of its own, so at least the copy's rows must be there. storage.objects is compared with the
  * files Liferaft could upload.
  */
-export async function countTarget(client: pg.Client, manifest: Manifest, filesAvailable: number): Promise<DrillTable[]> {
+export async function countTarget(client: pg.Client, manifest: Manifest, filesAvailable: number, override?: Map<string, number>): Promise<DrillTable[]> {
   const existing = new Set(
     (
       await client.query<{ k: string }>(`select n.nspname || '.' || c.relname as k from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r','p')`)
@@ -458,7 +475,7 @@ export async function countTarget(client: pg.Client, manifest: Manifest, filesAv
     const k = tableKey(t)
     const objects = k === 'storage.objects'
     if (DATA_SKIPPED.includes(k) && !objects) continue
-    const expected = objects ? filesAvailable : t.rows
+    const expected = objects ? filesAvailable : (override?.get(k) ?? t.rows)
     const restored = existing.has(k) ? Number((await client.query<{ n: string }>(`select count(*)::text as n from ${qualified(t)}`)).rows[0].n) : null
     const supabase = SUPABASE_OWNED.includes(t.schema)
     out.push({ schema: t.schema, name: t.name, expected, restored, ok: restored !== null && (supabase ? restored >= expected : restored === expected) })

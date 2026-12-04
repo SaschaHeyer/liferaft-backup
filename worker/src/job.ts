@@ -192,6 +192,7 @@ export async function runBackup(uid: string, pid: string, deps: JobDeps): Promis
       consistent: manifest.consistent,
       sha256: manifest.sha256,
       tableCounts: [...manifest.tables].sort((a, b) => b.rows - a.rows).slice(0, 300),
+      ...(manifest.columns ? { columns: manifest.columns.slice(0, 5000) } : {}),
       ...(files ? { files } : {}),
       ...(fns ? { functions: fns.run } : {}),
     } satisfies Partial<RunDoc>)

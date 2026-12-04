@@ -74,9 +74,12 @@ export async function secretNames(token: string, ref: string, f: Fetch = fetch):
   const list = await call<{ name?: unknown }[]>(f, `/v1/projects/${enc(ref)}/secrets`, { headers: bearer(token) }, 'secret list')
   return list
     .map((s) => (typeof s?.name === 'string' ? s.name : ''))
-    .filter((n) => /^[A-Za-z_][A-Za-z0-9_]{0,255}$/.test(n))
+    .filter((n) => /^[A-Za-z_][A-Za-z0-9_]{0,255}$/.test(n) && isCustomSecret(n))
     .sort()
 }
+
+/** Supabase provides SUPABASE_* secrets (URL, keys, DB URL, JWKS) in every project itself; only the others are yours to set. */
+export const isCustomSecret = (name: string) => !/^SUPABASE_/i.test(name)
 
 export const sha256Hex = (b: Buffer) => createHash('sha256').update(b).digest('hex')
 
