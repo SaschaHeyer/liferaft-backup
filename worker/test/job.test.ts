@@ -56,7 +56,7 @@ run('the job: backup then drill, as the scheduler runs it', () => {
     expect(m.projects.get('u1/p1')!.lastDrill).toMatchObject({ passed: true })
     expect(m.mails).toHaveLength(1)
     expect(m.mails[0].mail.subject).toBe('Drill passed: 6,141 rows came back (harbor-crm-prod)')
-    expect(m.mails[0].mail.html).toContain('All of them came back.')
+    expect(m.mails[0].mail.html).toContain('All 6,141 rows of harbor-crm-prod came back.')
   }, 240_000)
 
   it('"Only when something needs attention": a passed drill sends no email, a failed one still does', async () => {
@@ -70,11 +70,11 @@ run('the job: backup then drill, as the scheduler runs it', () => {
     // Break the copy: the drill fails and the owner hears about it despite the setting.
     await writeFile(join(dir, 'bucket-issues', b.object!), Buffer.from('not a backup'))
     expect((await runDrill('u1', 'p5', m.deps)).status).toBe('failed')
-    expect(m.mails.map((x) => x.mail.subject)).toEqual(['Restore drill failed for harbor-crm-prod'])
+    expect(m.mails.map((x) => x.mail.subject)).toEqual(['Action needed: restore drill failed for harbor-crm-prod'])
     // A failed backup is emailed too.
     m.secrets.set('p5', { uid: 'u1', method: 'sql', connEnc: enc(`postgresql://nobody:bad@127.0.0.1:${src.port}/postgres`) })
     expect((await runBackup('u1', 'p5', m.deps)).status).toBe('failed')
-    expect(m.mails.map((x) => x.mail.subject)).toContain('Backup failed for harbor-crm-prod')
+    expect(m.mails.map((x) => x.mail.subject)).toContain('Action needed: backup failed for harbor-crm-prod')
   }, 240_000)
 
   it('"Every report" (and projects from before the setting) gets the passed drill report', async () => {
@@ -97,7 +97,7 @@ run('the job: backup then drill, as the scheduler runs it', () => {
     const d = await runDrill('u1', 'p2', m.deps)
     expect(d.status).toBe('failed')
     expect(d.error).toMatch(/checksum/)
-    expect(m.mails[0].mail.subject).toBe('Restore drill failed for harbor-crm-prod')
+    expect(m.mails[0].mail.subject).toBe('Action needed: restore drill failed for harbor-crm-prod')
   }, 240_000)
 
   it('records a failed backup without leaking the password when the role is wrong', async () => {

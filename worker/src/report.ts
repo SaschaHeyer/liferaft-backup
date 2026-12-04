@@ -1,12 +1,11 @@
 import { fmt } from './manifest.js'
 import type { RunDoc } from './model.js'
 
-const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-const dur = (ms: number) => {
-  const s = Math.round(ms / 1000)
-  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} m ${s % 60} s`
-}
-const when = (ms: number) => new Date(ms).toUTCString().replace(' GMT', ' UTC')
+/**
+ * The emails the worker sends: the drill report and run failures. Same look as the account emails (api/src/emails.ts):
+ * cream page, white card, 560 px wide, table layout. Built for a phone first: the verdict and what to do come first,
+ * only tables that need attention are listed (stacked, never a wide table), everything else is one click away.
+ */
 
 export interface Mail {
   subject: string
@@ -14,61 +13,272 @@ export interface Mail {
   text: string
 }
 
+const C = { ink: '#14212B', soft: '#5A4A3E', paper: '#FFF4E6', card: '#FFFFFF', rule: '#EAD9C2', flare: '#F2541B', ok: '#1F6B5A', okBg: '#E3F1EC', bad: '#B3261E', badBg: '#FBE7E5' }
 const FOOT = 'Liferaft · Sascha Heyer · hello@liferaftbackups.com'
 
-function frame(title: string, body: string, appUrl: string, projectId: string): string {
-  return `<!doctype html><html><body style="margin:0;background:#FFF4E6;font:16px/1.5 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#14212B">
-<div style="max-width:620px;margin:0 auto;padding:28px 20px">
-<p style="font-weight:800;font-size:20px;margin:0 0 18px">Liferaft</p>
-<h1 style="font-size:28px;line-height:1.15;margin:0 0 14px">${esc(title)}</h1>
-${body}
-<p style="margin:24px 0"><a href="${esc(appUrl)}/app/projects/${esc(projectId)}" style="background:#14212B;color:#FFF4E6;padding:12px 18px;border-radius:999px;text-decoration:none;font-weight:700">Open the project</a></p>
-<p style="color:#5A4A3E;font-size:13px">${FOOT}</p></div></body></html>`
+const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+const dur = (ms: number) => {
+  const s = Math.round(ms / 1000)
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`
+}
+/** "Dec 4, 17:07 UTC" */
+const when = (ms: number) => {
+  const d = new Date(ms)
+  return `${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })}, ${d.toISOString().slice(11, 16)} UTC`
+}
+const signed = (n: number) => (n > 0 ? `+${fmt(n)}` : `−${fmt(-n)}`)
+
+type Tone = 'ok' | 'bad'
+
+interface Body {
+  subject: string
+  preheader: string
+  tone: Tone
+  /** short status word in the pill: "Drill passed", "Needs attention" */
+  status: string
+  heading: string
+  /** HTML blocks, in order */
+  blocks: string[]
+  button: { label: string; url: string }
+  reason: string
 }
 
-/** The weekly drill report: the result, every table with expected and restored rows, and what accessed the project. */
+const p = (t: string, extra = '') => `<p style="margin:0 0 14px;font-size:16px;line-height:1.5;color:${C.ink};${extra}">${t}</p>`
+
+/** Two to four key facts, one per line (label left, value right), so nothing runs wider than a phone. */
+function facts(rows: [string, string][]): string {
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:4px 0 18px;border-top:1px solid ${C.rule};">
+${rows.map(([k, v]) => `<tr><td style="padding:9px 0;border-bottom:1px solid ${C.rule};font-size:14px;color:${C.soft};">${esc(k)}</td><td align="right" style="padding:9px 0;border-bottom:1px solid ${C.rule};font-size:14px;font-weight:700;color:${C.ink};">${esc(v)}</td></tr>`).join('\n')}
+</table>`
+}
+
+function steps(items: string[]): string {
+  return `<p style="margin:6px 0 8px;font-size:13px;font-weight:700;letter-spacing:0.6px;text-transform:uppercase;color:${C.soft};">What to do</p>
+<ol style="margin:0 0 18px;padding-left:20px;font-size:16px;line-height:1.5;color:${C.ink};">${items.map((i) => `<li style="margin:0 0 6px;">${i}</li>`).join('')}</ol>`
+}
+
+function layout(b: Body): string {
+  const pill = b.tone === 'ok' ? `background:${C.okBg};color:${C.ok};` : `background:${C.badBg};color:${C.bad};`
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>${esc(b.subject)}</title></head>
+<body style="margin:0;padding:0;background:${C.paper};font-family:Helvetica,Arial,sans-serif;">
+<span style="display:none;max-height:0;overflow:hidden;opacity:0;">${esc(b.preheader)}</span>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${C.paper};"><tr><td align="center" style="padding:24px 12px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;">
+<tr><td style="padding:0 4px 16px;font-size:22px;font-weight:800;letter-spacing:-0.5px;color:${C.ink};"><span style="display:inline-block;width:14px;height:14px;border:4px solid ${C.flare};border-radius:50%;vertical-align:-3px;margin-right:8px;"></span>Liferaft</td></tr>
+<tr><td style="background:${C.card};border:1px solid ${C.rule};border-radius:18px;padding:24px 20px 10px;">
+<p style="margin:0 0 12px;"><span style="display:inline-block;${pill}border-radius:99px;padding:4px 12px;font-size:13px;font-weight:700;">${esc(b.status)}</span></p>
+<h1 style="margin:0 0 14px;font-weight:800;font-size:24px;line-height:1.2;letter-spacing:-0.4px;color:${C.ink};">${esc(b.heading)}</h1>
+${b.blocks.join('\n')}
+<table role="presentation" cellpadding="0" cellspacing="0" style="margin:4px 0 18px;"><tr><td style="background:${C.ink};border-radius:99px;">
+<a href="${esc(b.button.url)}" style="display:inline-block;padding:13px 24px;font-size:16px;font-weight:700;color:${C.paper};text-decoration:none;">${esc(b.button.label)}</a>
+</td></tr></table>
+</td></tr>
+<tr><td style="padding:18px 4px 0;font-size:12px;line-height:1.6;color:${C.soft};">${esc(b.reason)}<br>${esc(FOOT)}<br>Questions? Just reply.</td></tr>
+</table></td></tr></table></body></html>`
+}
+
+interface TableResult {
+  schema: string
+  name: string
+  expected: number
+  restored: number | null
+  ok: boolean
+}
+
+/** Each table that did not match as a small stacked block: name, then backup → restored and the difference. */
+function problemTables(bad: TableResult[]): string {
+  const shown = bad.slice(0, 8)
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 18px;">
+${shown
+  .map((t) => {
+    const diff = t.restored === null ? 'missing after restore' : `${signed(t.restored - t.expected)} rows`
+    return `<tr><td style="padding:10px 12px;background:${C.badBg};border-radius:10px;">
+<div style="font:600 14px/1.35 ui-monospace,Menlo,Consolas,monospace;color:${C.ink};word-break:break-all;">${esc(`${t.schema}.${t.name}`)}</div>
+<div style="font-size:14px;line-height:1.4;color:${C.ink};margin-top:2px;">${fmt(t.expected)} in the backup → ${t.restored === null ? 'none' : fmt(t.restored)} restored · <b style="color:${C.bad};">${esc(diff)}</b></div>
+</td></tr><tr><td style="height:6px;line-height:6px;font-size:0;">&nbsp;</td></tr>`
+  })
+  .join('\n')}
+${bad.length > shown.length ? `<tr><td style="font-size:14px;color:${C.soft};">and ${bad.length - shown.length} more tables, listed on the project page</td></tr>` : ''}
+</table>`
+}
+
+/** "7 backups, 1 download, 1 drill": what touched the project, as one line instead of a list. */
+function accessLine(access: { action: string }[]): string {
+  const n = (re: RegExp) => access.filter((a) => re.test(a.action)).length
+  const parts: string[] = []
+  const backups = n(/pg_dump/)
+  const downloads = n(/download/)
+  const roles = n(/login role created/)
+  if (backups) parts.push(`${backups} backup${backups === 1 ? '' : 's'}`)
+  if (downloads) parts.push(`${downloads} download link${downloads === 1 ? '' : 's'}`)
+  if (roles) parts.push(`${roles} temporary login role${roles === 1 ? '' : 's'} (each deleted after its run)`)
+  return parts.length ? parts.join(', ') : 'nothing besides this drill'
+}
+
+/** The drill report. Passed: one line of good news and the facts. Failed: what is wrong, what to do, the tables that differ. */
 export function drillMail(o: { projectName: string; projectId: string; run: RunDoc; appUrl: string; access: { at: number; action: string; detail: string }[] }): Mail {
   const d = o.run.drill!
-  const subject = d.passed
-    ? `Drill passed: ${fmt(d.restoredRows)} rows came back (${o.projectName})`
-    : `Drill FAILED for ${o.projectName}: ${d.tables.filter((t) => !t.ok).length} tables did not match`
-  const rows = [...d.tables].sort((a, b) => Number(a.ok) - Number(b.ok) || b.expected - a.expected).slice(0, 40)
-  const table = `<table style="width:100%;border-collapse:collapse;font:13px/1.3 ui-monospace,Menlo,monospace">
-<tr><th align="left">Table</th><th align="right">Backup</th><th align="right">Restored</th><th align="right">Check</th></tr>
-${rows.map((t) => `<tr><td style="border-top:1px solid #EAD9C2;padding:6px 0">${esc(`${t.schema}.${t.name}`)}</td><td align="right">${fmt(t.expected)}</td><td align="right">${t.restored === null ? 'missing' : fmt(t.restored)}</td><td align="right" style="color:${t.ok ? '#1F6B5A' : '#B3261E'};font-weight:600">${t.ok ? 'match' : 'MISMATCH'}</td></tr>`).join('\n')}
-${d.tables.length > rows.length ? `<tr><td colspan="4" style="border-top:1px solid #EAD9C2;padding:6px 0">${d.tables.length - rows.length} more tables, all ${d.tables.slice(40).every((t) => t.ok) ? 'matching' : 'listed in the dashboard'}</td></tr>` : ''}
-</table>`
-  const lead = d.passed
-    ? `<p>We restored the backup of ${esc(when(d.backupAt))} into a fresh Postgres ${d.scratchMajor} and counted every table. <b>${fmt(d.restoredRows)} rows in ${d.tables.length} tables, all of them came back</b>, in ${dur(o.run.durationMs ?? 0)}.</p>`
-    : `<p>We restored the backup of ${esc(when(d.backupAt))} and the row counts did not match the backup's manifest. The copy is kept; please look at the tables below and reply to this email if you want help.</p>`
-  const warn = d.restoreErrorCount
-    ? `<p style="font-size:14px;color:#5A4A3E">${d.restoreErrorCount} objects needed Supabase-only extensions and were skipped in the scratch database (rows are not affected), e.g. <code>${esc(d.restoreErrors[0] ?? '')}</code></p>`
-    : ''
-  const access = o.access.length
-    ? `<h2 style="font-size:18px;margin:22px 0 6px">Access this week</h2><ul style="padding-left:18px;font-size:14px">${o.access
-        .slice(0, 20)
-        .map((a) => `<li>${esc(when(a.at))}: ${esc(a.action)}, ${esc(a.detail)}</li>`)
-        .join('')}</ul>`
-    : ''
-  const html = frame(d.passed ? `${fmt(d.restoredRows)} rows. All of them came back.` : 'The restore drill did not match.', lead + table + warn + access, o.appUrl, o.projectId)
-  const text = [
+  const url = `${o.appUrl}/app/projects/${o.projectId}`
+  const bad = d.tables.filter((t) => !t.ok)
+  const missingRows = bad.reduce((s, t) => s + Math.max(0, t.expected - (t.restored ?? 0)), 0)
+  const reason = `You get this because Liferaft runs restore drills for ${o.projectName}. Change which emails you get on the project page.`
+
+  if (d.passed) {
+    const subject = `Drill passed: ${fmt(d.restoredRows)} rows came back (${o.projectName})`
+    const html = layout({
+      subject,
+      preheader: `Every table of ${o.projectName} restored with the same row count. Nothing to do.`,
+      tone: 'ok',
+      status: 'Drill passed',
+      heading: `All ${fmt(d.restoredRows)} rows of ${o.projectName} came back.`,
+      blocks: [
+        p(`We restored your newest copy into a fresh Postgres and counted every table. <b>Nothing to do.</b>`),
+        facts([
+          ['Copy tested', when(d.backupAt)],
+          ['Tables', `${fmt(d.tables.length)}, all matching`],
+          ['Restore took', dur(o.run.durationMs ?? 0)],
+          ['Since the last report', accessLine(o.access)],
+        ]),
+      ],
+      button: { label: 'See every table', url },
+      reason,
+    })
+    const text = [
+      `All ${fmt(d.restoredRows)} rows of ${o.projectName} came back. Nothing to do.`,
+      '',
+      `Copy tested: ${when(d.backupAt)}`,
+      `Tables: ${d.tables.length}, all matching`,
+      `Restore took: ${dur(o.run.durationMs ?? 0)}`,
+      `Since the last report: ${accessLine(o.access)}`,
+      '',
+      `See every table: ${url}`,
+      '',
+      reason,
+      FOOT,
+    ].join('\n')
+    return { subject, html, text }
+  }
+
+  const heading =
+    bad.length === 1
+      ? `${bad[0].schema}.${bad[0].name} did not restore completely.`
+      : `${bad.length} tables did not restore completely.`
+  const subject = `Action needed: restore drill failed for ${o.projectName}`
+  const lostLine = missingRows ? ` ${fmt(missingRows)} row${missingRows === 1 ? '' : 's'} that were in your database at backup time did not come back.` : ''
+  const todo = [
+    `Press <b>Back up now</b> on the project page to make a fresh copy, then <b>Run a drill</b>.`,
+    `If the new drill passes, you're covered again. If it fails the same way, reply to this email and we'll look at it with you.`,
+  ]
+  const html = layout({
     subject,
+    preheader: `Your newest copy of ${o.projectName} would not fully restore. Your live database is not affected.`,
+    tone: 'bad',
+    status: 'Needs attention',
+    heading,
+    blocks: [
+      p(`We restored your copy of ${esc(when(d.backupAt))} and counted every table.${esc(lostLine)} <b>Your live Supabase database is not affected</b>, but this copy can't be trusted for a restore.`),
+      steps(todo),
+      p('Tables that differ:', `font-size:13px;font-weight:700;letter-spacing:0.6px;text-transform:uppercase;color:${C.soft};margin:6px 0 8px;`),
+      problemTables(bad),
+      p(`${fmt(d.tables.length - bad.length)} other tables matched.`, `font-size:14px;color:${C.soft};`),
+    ],
+    button: { label: 'Open the project', url },
+    reason,
+  })
+  const text = [
+    `ACTION NEEDED: ${heading}`,
     '',
-    d.passed ? `Restored the backup of ${when(d.backupAt)}: ${fmt(d.restoredRows)} rows in ${d.tables.length} tables, all matched.` : 'The row counts did not match:',
-    ...rows.map((t) => `${t.schema}.${t.name}: ${fmt(t.expected)} -> ${t.restored === null ? 'missing' : fmt(t.restored)} ${t.ok ? 'match' : 'MISMATCH'}`),
+    `We restored your copy of ${when(d.backupAt)}.${lostLine} Your live Supabase database is not affected, but this copy can't be trusted for a restore.`,
     '',
-    ...o.access.slice(0, 20).map((a) => `${when(a.at)}: ${a.action}, ${a.detail}`),
+    'What to do:',
+    '1. Press "Back up now" on the project page, then "Run a drill".',
+    "2. If it fails the same way, reply to this email and we'll look at it with you.",
     '',
-    `${o.appUrl}/app/projects/${o.projectId}`,
+    'Tables that differ:',
+    ...bad.slice(0, 8).map((t) => `- ${t.schema}.${t.name}: ${fmt(t.expected)} in the backup, ${t.restored === null ? 'none' : fmt(t.restored)} restored`),
+    ...(bad.length > 8 ? [`- and ${bad.length - 8} more`] : []),
+    '',
+    `Open the project: ${url}`,
+    '',
+    reason,
     FOOT,
   ].join('\n')
   return { subject, html, text }
 }
 
+/** What a failure means and what to do, from the error text. */
+function explain(kind: 'backup' | 'drill', error: string): { heading: string; meaning: string; todo: string[] } {
+  const e = error.toLowerCase()
+  if (kind === 'drill' && e.includes('checksum'))
+    return {
+      heading: 'Your newest copy is damaged.',
+      meaning: 'The stored file no longer matches the checksum we recorded when we made it, so it would not restore. Your live database is not affected.',
+      todo: ['Press <b>Back up now</b> on the project page to make a fresh copy, then <b>Run a drill</b>.', 'If this happens again, reply to this email.'],
+    }
+  if (/password authentication|authentication failed|role .* does not exist|no supabase authorization|refresh|invalid_grant|unauthorized|401/.test(e))
+    return {
+      heading: 'Liferaft can no longer log in to your database.',
+      meaning: 'The backup could not start, so no new copy was made. Your earlier copies are untouched.',
+      todo: [
+        'If you connected with Supabase: open the project page and connect again (the authorization may have been revoked).',
+        'If you pasted a connection string: the role or its password changed. Run the role SQL from the project page again and save the new connection string.',
+      ],
+    }
+  if (/permission denied/.test(e))
+    return {
+      heading: "Liferaft's role can't read everything.",
+      meaning: 'The backup stopped because the role lacks read access to part of the database. Your earlier copies are untouched.',
+      todo: ['Run the role SQL from the project page again (it grants read access to every table).', 'Then press <b>Back up now</b>.'],
+    }
+  if (/paused|could not translate host|timeout|timed out|econnrefused|enotfound/.test(e))
+    return {
+      heading: "Liferaft couldn't reach your database.",
+      meaning: 'Most often the Supabase project is paused or was restarted. Your earlier copies are untouched.',
+      todo: ['Check the project is running in the Supabase dashboard.', 'Then press <b>Back up now</b>. The next scheduled run also tries again.'],
+    }
+  return {
+    heading: kind === 'backup' ? "The backup didn't finish." : "The restore drill didn't finish.",
+    meaning: kind === 'backup' ? 'No new copy was made this time. Your earlier copies are untouched.' : 'We could not check your newest copy this time. Your live database and your copies are not changed.',
+    todo: [`Press <b>${kind === 'backup' ? 'Back up now' : 'Run a drill'}</b> on the project page to try again.`, 'If it keeps failing, reply to this email with the error below.'],
+  }
+}
+
 export function failureMail(o: { projectName: string; projectId: string; kind: 'backup' | 'drill'; error: string; appUrl: string }): Mail {
-  const subject = `${o.kind === 'backup' ? 'Backup' : 'Restore drill'} failed for ${o.projectName}`
-  const body = `<p>Tonight's ${o.kind === 'backup' ? 'backup' : 'restore drill'} did not finish. Your earlier copies are untouched.</p>
-<p style="font:13px/1.4 ui-monospace,Menlo,monospace;background:#fff;border-radius:12px;padding:12px">${esc(o.error)}</p>
-<p>Most often the role's password changed or the project is paused. Reply to this email if it keeps happening.</p>`
-  return { subject, html: frame(subject, body, o.appUrl, o.projectId), text: `${subject}\n\n${o.error}\n\n${o.appUrl}/app/projects/${o.projectId}\n${FOOT}` }
+  const url = `${o.appUrl}/app/projects/${o.projectId}`
+  const x = explain(o.kind, o.error)
+  const subject = `Action needed: ${o.kind === 'backup' ? 'backup' : 'restore drill'} failed for ${o.projectName}`
+  const reason = `You get this because Liferaft backs up ${o.projectName}. Failures are always emailed.`
+  const html = layout({
+    subject,
+    preheader: x.meaning,
+    tone: 'bad',
+    status: 'Needs attention',
+    heading: x.heading,
+    blocks: [
+      p(esc(x.meaning)),
+      steps(x.todo),
+      `<p style="margin:0 0 6px;font-size:13px;color:${C.soft};">The error, for reference:</p>
+<p style="margin:0 0 18px;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;background:${C.paper};border-radius:10px;padding:10px 12px;color:${C.ink};word-break:break-all;overflow-wrap:anywhere;">${esc(o.error)}</p>`,
+    ],
+    button: { label: 'Open the project', url },
+    reason,
+  })
+  const strip = (t: string) => t.replace(/<[^>]+>/g, '')
+  const text = [
+    `ACTION NEEDED: ${x.heading}`,
+    '',
+    x.meaning,
+    '',
+    'What to do:',
+    ...x.todo.map((t, i) => `${i + 1}. ${strip(t)}`),
+    '',
+    `Error: ${o.error}`,
+    '',
+    `Open the project: ${url}`,
+    '',
+    reason,
+    FOOT,
+  ].join('\n')
+  return { subject, html, text }
 }
