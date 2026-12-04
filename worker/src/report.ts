@@ -464,3 +464,184 @@ export function restoreMail(o: { projectName: string; projectId: string; run: Ru
   ].join('\n')
   return { subject, html, text }
 }
+
+// ---------------------------------------------------------------- pause guard
+
+/** Supabase's current rule (supabase.com/docs/guides/platform/free-project-pausing, checked 2026-12-04). */
+export const RESUME_WINDOW = '1 year'
+const day = (ms: number) => new Date(ms).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
+const strip = (t: string) => t.replace(/<[^>]+>/g, '')
+const link = (url: string, label: string) => `<a href="${esc(url)}" style="color:${C.ink};font-weight:700;">${esc(label)}</a>`
+const mono = (t: string) =>
+  `<p style="margin:0 0 18px;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;background:${C.paper};border-radius:10px;padding:10px 12px;color:${C.ink};word-break:break-all;overflow-wrap:anywhere;">${esc(t)}</p>`
+const code = (t: string) => `<code style="font:13px ui-monospace,Menlo,Consolas,monospace;word-break:break-all;">${esc(t)}</code>`
+
+/** The project was paused by Supabase (or, with a connection string, fails the way a paused project fails). Once per pause. */
+export function pausedMail(o: { projectName: string; projectId: string; ref: string | null; source: 'api' | 'connection'; since: number; newestCopyAt: number | null; error?: string; appUrl: string }): Mail {
+  const url = `${o.appUrl}/app/projects/${o.projectId}`
+  const dash = o.ref ? `https://supabase.com/dashboard/project/${o.ref}` : 'https://supabase.com/dashboard/projects'
+  const sure = o.source === 'api'
+  const subject = sure ? `${o.projectName} was paused by Supabase` : `${o.projectName} looks paused by Supabase`
+  const intro = sure
+    ? 'Supabase pauses projects on its Free plan after a week of low activity. While the project is paused, your app can’t reach its database, API or Storage.'
+    : 'The last two backups could not reach the database, and they failed the way a paused Supabase project fails. Supabase pauses projects on its Free plan after a week of low activity; while paused, your app can’t reach its database, API or Storage.'
+  const copy = o.newestCopyAt ? `The newest is from ${when(o.newestCopyAt)}.` : 'There is no finished copy yet.'
+  const rest = sure
+    ? `${copy} We make no new backups while the project is paused, and we delete none of the copies we have.`
+    : `${copy} We keep trying on schedule, delete none of the copies we have, and don’t email about each failed backup until one gets through again.`
+  const todo = [
+    `Resume it in the Supabase dashboard: open ${link(dash, 'the project')} and click <b>Resume project</b>.`,
+    `Supabase lets you resume a paused project for up to ${RESUME_WINDOW} (its rule as of December 2026). After that it can’t be resumed from the dashboard, and once Supabase deletes the project its own backups are gone too. Your Liferaft copies stay either way.`,
+    ...(sure ? [] : ['Not paused? Then the connection string or the backup role changed: run the role SQL from the project page again.']),
+    'Projects on a paid Supabase plan are never paused for inactivity.',
+  ]
+  const reason = `You get this once per pause of ${o.projectName}, whatever your report setting.`
+  const html = layout({
+    subject,
+    preheader: 'Your app is offline until it is resumed. Your Liferaft copies are safe.',
+    tone: 'warn',
+    status: sure ? 'Paused by Supabase' : 'Looks paused',
+    heading: subject,
+    blocks: [
+      p(esc(intro)),
+      p(`<b>Your Liferaft copies are safe.</b> ${esc(rest)}`),
+      facts([
+        [sure ? 'Paused since' : 'Unreachable since', when(o.since)],
+        ['Newest Liferaft copy', o.newestCopyAt ? when(o.newestCopyAt) : 'none yet'],
+        ['Supabase resume window', RESUME_WINDOW],
+      ]),
+      steps(todo),
+      ...(o.error ? [`<p style="margin:0 0 6px;font-size:13px;color:${C.soft};">The last error:</p>`, mono(o.error)] : []),
+    ],
+    button: { label: 'Open the project in Liferaft', url },
+    reason,
+  })
+  const text = [
+    subject,
+    '',
+    intro,
+    '',
+    `Your Liferaft copies are safe. ${rest}`,
+    '',
+    'What to do:',
+    `1. Resume it in the Supabase dashboard: ${dash} → Resume project.`,
+    ...todo.slice(1).map((t, i) => `${i + 2}. ${strip(t)}`),
+    '',
+    ...(o.error ? [`Last error: ${o.error}`, ''] : []),
+    `Open the project in Liferaft: ${url}`,
+    '',
+    reason,
+    FOOT,
+  ].join('\n')
+  return { subject, html, text }
+}
+
+/** The project runs again after a pause. Only with "Every report". */
+export function backOnlineMail(o: { projectName: string; projectId: string; pausedSince: number; at: number; appUrl: string }): Mail {
+  const url = `${o.appUrl}/app/projects/${o.projectId}`
+  const subject = `${o.projectName} is back online`
+  const body = `${o.projectName} is running again (paused since ${when(o.pausedSince)}, running again by ${when(o.at)}). Liferaft backs it up on schedule again.`
+  const reason = `You get this because ${o.projectName} is set to every report. Change which emails you get on the project page.`
+  const html = layout({ subject, preheader: 'Backups run on schedule again.', tone: 'ok', status: 'Back online', heading: subject, blocks: [p(esc(body))], button: { label: 'Open the project', url }, reason })
+  return { subject, html, text: [subject, '', body, '', `Open the project: ${url}`, '', reason, FOOT].join('\n') }
+}
+
+// ---------------------------------------------------------------- pg_cron monitor
+
+interface CronJobLike {
+  id: number
+  name: string
+  command: string
+  schedule: string
+  lastRunAt: number | null
+  lastError: string | null
+  lastErrorAt: number | null
+  runs24h: number
+  failed24h: number
+}
+
+const historySql = (id: number) => `select status, start_time, return_message from cron.job_run_details where jobid = ${id} order by start_time desc limit 20;`
+const cronReason = (name: string) => `You get this because Liferaft watches the pg_cron jobs of ${name}: one email per incident, at most one a day per job. Mute cron emails on the project page.`
+
+/** A pg_cron job failed. Once per incident (cron.ts mergeCron). */
+export function cronFailedMail(o: { projectName: string; projectId: string; job: CronJobLike; appUrl: string }): Mail {
+  const url = `${o.appUrl}/app/projects/${o.projectId}#cron`
+  const j = o.job
+  const subject = `Cron job ${j.name} failed (${o.projectName})`
+  const often = `${fmt(j.failed24h)} of ${fmt(j.runs24h)} run${j.runs24h === 1 ? '' : 's'} failed`
+  const intro = `pg_cron ran ${j.name} in ${o.projectName}${j.lastErrorAt ? ` at ${when(j.lastErrorAt)}` : ''} and it ended with an error. Liferaft only reads the job history; nothing was changed.`
+  const todo = [
+    'Run the command by hand in the Supabase SQL Editor to see the full error.',
+    `See its recent runs: ${code(historySql(j.id))}`,
+    'Once a run succeeds, the incident is closed; a new failure after that emails again.',
+  ]
+  const reason = cronReason(o.projectName)
+  const html = layout({
+    subject,
+    preheader: j.lastError ?? 'A pg_cron job ended with an error.',
+    tone: 'bad',
+    status: 'Cron job failed',
+    heading: `The cron job ${j.name} failed.`,
+    blocks: [
+      p(esc(intro)),
+      facts([
+        ['Failed at', j.lastErrorAt ? when(j.lastErrorAt) : 'recently'],
+        ['Last 24 hours', often],
+        ['Schedule', j.schedule],
+      ]),
+      ...(j.lastError ? [`<p style="margin:0 0 6px;font-size:13px;color:${C.soft};">The error:</p>`, mono(j.lastError)] : []),
+      `<p style="margin:0 0 6px;font-size:13px;color:${C.soft};">The command:</p>`,
+      mono(j.command),
+      steps(todo),
+    ],
+    button: { label: 'See all scheduled jobs', url },
+    reason,
+  })
+  const text = [
+    `The cron job ${j.name} failed.`,
+    '',
+    intro,
+    '',
+    `Failed at: ${j.lastErrorAt ? when(j.lastErrorAt) : 'recently'}`,
+    `Last 24 hours: ${often}`,
+    `Schedule: ${j.schedule}`,
+    ...(j.lastError ? [`Error: ${j.lastError}`] : []),
+    `Command: ${j.command}`,
+    '',
+    'What to do:',
+    ...todo.map((t, i) => `${i + 1}. ${strip(t)}`),
+    '',
+    `See all scheduled jobs: ${url}`,
+    '',
+    reason,
+    FOOT,
+  ].join('\n')
+  return { subject, html, text }
+}
+
+/** A pg_cron job has not run for more than twice its schedule's gap. Once until it runs again. */
+export function cronMissedMail(o: { projectName: string; projectId: string; job: CronJobLike; gap: string; appUrl: string }): Mail {
+  const url = `${o.appUrl}/app/projects/${o.projectId}#cron`
+  const j = o.job
+  const subject = j.lastRunAt ? `Cron job ${j.name} hasn’t run since ${day(j.lastRunAt)} (${o.projectName})` : `Cron job ${j.name} hasn’t run yet (${o.projectName})`
+  const intro = `Its schedule (${j.schedule}) asks for a run at least every ${o.gap}, but ${j.lastRunAt ? `the newest run in cron.job_run_details started ${when(j.lastRunAt)}` : 'cron.job_run_details has no run of it'}.`
+  const why = 'Usually the pg_cron background worker stopped (a database restart or upgrade can do that), the previous run is still going (pg_cron skips a run while the last one is busy), or the job was scheduled again under a new name.'
+  const todo = [
+    `See its recent runs: ${code(historySql(j.id))}`,
+    `Check that pg_cron’s worker runs: ${code("select pid, backend_start from pg_stat_activity where backend_type = 'pg_cron launcher';")} No row means it stopped; restarting the project in the Supabase dashboard starts it again.`,
+    'We email again only after the job has run and then misses again.',
+  ]
+  const reason = cronReason(o.projectName)
+  const html = layout({
+    subject,
+    preheader: intro,
+    tone: 'warn',
+    status: 'Cron job missed',
+    heading: j.lastRunAt ? `${j.name} hasn’t run since ${when(j.lastRunAt)}.` : `${j.name} hasn’t run yet.`,
+    blocks: [p(esc(intro)), p(esc(why)), `<p style="margin:0 0 6px;font-size:13px;color:${C.soft};">The command:</p>`, mono(j.command), steps(todo)],
+    button: { label: 'See all scheduled jobs', url },
+    reason,
+  })
+  const text = [subject, '', intro, why, '', `Command: ${j.command}`, '', 'What to do:', ...todo.map((t, i) => `${i + 1}. ${strip(t)}`), '', `See all scheduled jobs: ${url}`, '', reason, FOOT].join('\n')
+  return { subject, html, text }
+}

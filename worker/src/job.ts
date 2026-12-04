@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { formatConn, parseConn, scrub } from './conn.js'
+import pg from 'pg'
+import { clientConfig, formatConn, parseConn, scrub } from './conn.js'
 import { drill } from './drill.js'
 import { dumpDatabase } from './dump.js'
 import { backupFunctions, verifyFunctions, type FunctionsCheck, type FunctionsManifest } from './functions.js'
@@ -12,6 +13,8 @@ import {
   egressEstimate,
   egressMailDue,
   functionsAllowed,
+  PAUSE_LIKE,
+  PAUSED_STATUSES,
   objectPrefix,
   reportMode,
   stamp,
@@ -25,7 +28,8 @@ import {
 } from './model.js'
 import { drillMail, egressMail, failureMail, type Mail } from './report.js'
 import { copyStorageFiles, type StorageTarget } from './storagefiles.js'
-import { createLoginRole, deleteLoginRole, isScopeError, organizationPlan, poolerHost, reconnectHint, refreshTokens, storageSecretKey } from './supabase.js'
+import { createLoginRole, deleteLoginRole, isScopeError, organizationPlan, poolerHost, projectStatus, reconnectHint, refreshTokens, storageSecretKey, type OAuthTokens } from './supabase.js'
+import { applyConnected, applyConnectionFailure, applyCron, applyStatus, type WatchDeps } from './watch.js'
 
 type Log = (msg: string, extra?: Record<string, unknown>) => void
 
@@ -72,22 +76,56 @@ interface Creds {
   api?: { token: string; ref: string }
 }
 
+/** Refreshes the OAuth tokens of a project; the rotated refresh token is stored at once, encrypted. */
+async function oauthTokens(secret: ProjectSecret, pid: string, deps: JobDeps): Promise<OAuthTokens> {
+  if (!deps.oauth) throw new Error('Connect with Supabase is not configured on this worker')
+  if (!secret.refreshEnc) throw new Error('No Supabase authorization stored for this project')
+  const tokens = await refreshTokens({ ...deps.oauth, refreshToken: await deps.decrypt(secret.refreshEnc), fetch: deps.fetch })
+  if (tokens.refresh_token) await deps.updateSecret(pid, { refreshEnc: await deps.encrypt(tokens.refresh_token) })
+  return tokens
+}
+
+/** The pause guard and cron monitor's view of the job's dependencies: mail goes to the account owner. */
+export function watchDeps(uid: string, deps: JobDeps): WatchDeps {
+  return {
+    appUrl: deps.appUrl,
+    now: deps.now ?? Date.now,
+    log: deps.log,
+    async send(mail) {
+      if (!deps.sendMail) return false
+      const to = await deps.userEmail(uid)
+      if (!to) return false
+      await deps.sendMail(to, mail)
+      return true
+    },
+  }
+}
+
+/** Reads pg_cron's tables with the run's own login (read-only, one minute at most). */
+async function withClient<T>(conn: string, fn: (run: (sql: string) => Promise<Record<string, unknown>[]>) => Promise<T>): Promise<T> {
+  const c = new pg.Client(clientConfig(parseConn(conn)))
+  await c.connect()
+  try {
+    await c.query(`set statement_timeout = '60s'`)
+    return await fn(async (sql) => (await c.query(sql)).rows)
+  } finally {
+    await c.end().catch(() => undefined)
+  }
+}
+
 /** Resolves the credentials of one run. With OAuth, a temporary read-only role that is deleted again afterwards. */
-async function credentials(uid: string, pid: string, secret: ProjectSecret, deps: JobDeps): Promise<Creds> {
+async function credentials(uid: string, pid: string, secret: ProjectSecret, deps: JobDeps, refreshed?: OAuthTokens): Promise<Creds> {
   const now = deps.now ?? Date.now
   if (secret.method === 'sql') {
     if (!secret.connEnc) throw new Error('No connection string stored for this project')
     const conn = await deps.decrypt(secret.connEnc)
     return { conn, role: parseConn(conn).user.split('.')[0], cleanup: async () => {} }
   }
-  if (!deps.oauth) throw new Error('Connect with Supabase is not configured on this worker')
-  if (!secret.refreshEnc) throw new Error('No Supabase authorization stored for this project')
   const project = await deps.getProject(uid, pid)
   const ref = project?.ref
   if (!ref) throw new Error('This project has no Supabase project ref')
-  const tokens = await refreshTokens({ ...deps.oauth, refreshToken: await deps.decrypt(secret.refreshEnc), fetch: deps.fetch })
-  // Refresh tokens rotate: store the new one at once, encrypted.
-  if (tokens.refresh_token) await deps.updateSecret(pid, { refreshEnc: await deps.encrypt(tokens.refresh_token) })
+  // Refresh tokens rotate: oauthTokens stores the new one at once, encrypted.
+  const tokens = refreshed ?? (await oauthTokens(secret, pid, deps))
   const t0 = now()
   const role = await createLoginRole(tokens.access_token, ref, deps.fetch, now)
   await deps.access(uid, pid, { at: now(), actor: 'worker', action: 'login role created', detail: `Temporary read-only role ${role.role}, valid ${role.ttl_seconds} s, through the Supabase Management API`, role: role.role })
@@ -128,14 +166,36 @@ export async function runBackup(uid: string, pid: string, deps: JobDeps): Promis
   if (!secret || secret.uid !== uid) throw new Error(`No credentials for project ${pid}`)
   const started = now()
   const run: RunDoc = { id: `${stamp(started)}-backup`, kind: 'backup', status: 'running', startedAt: started }
-  await deps.saveRun(uid, pid, run)
   await deps.updateProject(uid, pid, { running: { kind: 'backup', since: started } })
   const dir = await tmp(deps)
+  const watch = watchDeps(uid, deps)
   let creds: Creds | null = null
+  let watched: Partial<ProjectDoc> = {}
   try {
-    creds = await credentials(uid, pid, secret, deps)
+    // Connect with Supabase: a project Supabase paused is not backed up (no failed run, no failure email); the pause
+    // email goes out once. The status read is cheap and needs only projects:read.
+    let tokens: OAuthTokens | undefined
+    if (secret.method === 'oauth' && project.ref) {
+      tokens = await oauthTokens(secret, pid, deps)
+      const status = await projectStatus(tokens.access_token, project.ref, deps.fetch).catch(() => null)
+      const newest = status && PAUSED_STATUSES.includes(status) ? ((await deps.latestBackup(uid, pid))?.startedAt ?? null) : null
+      watched = await applyStatus(pid, project, status, newest, watch)
+      if (watched.pausedSince) {
+        await deps.updateProject(uid, pid, { ...watched, running: null, nextBackupAt: started + 6 * 3_600_000 })
+        deps.log('backup skipped: the Supabase project is paused', { pid, status })
+        return Object.assign(run, { status: 'skipped' as const, finishedAt: now(), error: `The Supabase project is paused (${status})` })
+      }
+    }
+    await deps.saveRun(uid, pid, run)
+    creds = await credentials(uid, pid, secret, deps, tokens)
     const file = join(dir, 'dump.sql.gz')
     const { manifest, durationMs } = await dumpDatabase({ conn: creds.conn, outFile: file, log: deps.log })
+    // pg_cron jobs, read with the same login while it exists (Solo and Agency). Never fails the backup.
+    const cron = await withClient(creds.conn, (q) => applyCron(pid, { ...project, ...watched }, q, 'backup', watch)).catch((e) => {
+      deps.log('cron: not read', { pid, error: scrub(e instanceof Error ? e.message : String(e)) })
+      return {}
+    })
+    const back = await applyConnected(pid, { ...project, ...watched }, watch)
     await deps.access(uid, pid, {
       at: now(),
       actor: 'worker',
@@ -209,6 +269,10 @@ export async function runBackup(uid: string, pid: string, deps: JobDeps): Promis
     }
     const egress = await egressCheck(uid, pid, { ...project, lastBackup, ...(usage ? { usage } : {}), ...(supabasePlan ? { supabasePlan } : {}) }, deps)
     await deps.updateProject(uid, pid, {
+      ...watched,
+      ...back,
+      ...cron,
+      ...(secret.method === 'oauth' && project.nextWatchAt == null ? { nextWatchAt: now() + 3_600_000 } : {}),
       running: null,
       status: 'active',
       // A manual run also counts as the scheduled one.
@@ -225,8 +289,15 @@ export async function runBackup(uid: string, pid: string, deps: JobDeps): Promis
     const error = scrub(e instanceof Error ? e.message : String(e))
     Object.assign(run, { status: 'failed', finishedAt: now(), durationMs: now() - started, error })
     await deps.saveRun(uid, pid, run)
-    await deps.updateProject(uid, pid, { running: null, status: 'error', lastBackup: { runId: run.id, at: started, ok: false, error } })
-    await notifyFailure(uid, pid, project, 'backup', error, deps)
+    // Connection string projects: two failures in a row the way a paused project fails mark it "looks paused" (one
+    // email) and the failure emails stop until a backup gets through.
+    let pause: { fields: Partial<ProjectDoc>; quiet: boolean } = { fields: project.pauseFails ? { pauseFails: 0 } : {}, quiet: false }
+    if (secret.method === 'sql' && project.serverVersion && PAUSE_LIKE.test(error)) {
+      const newest = (await deps.latestBackup(uid, pid).catch(() => null))?.startedAt ?? null
+      pause = await applyConnectionFailure(pid, project, error, newest, watch)
+    }
+    await deps.updateProject(uid, pid, { ...watched, ...pause.fields, running: null, status: 'error', lastBackup: { runId: run.id, at: started, ok: false, error } })
+    if (!pause.quiet) await notifyFailure(uid, pid, project, 'backup', error, deps)
     deps.log('backup failed', { uid, pid, error })
     return run
   } finally {

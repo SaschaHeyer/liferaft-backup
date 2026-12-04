@@ -140,7 +140,8 @@ run('the job: backup then drill, as the scheduler runs it', () => {
     await c.end()
     expect(b.status, b.error).toBe('ok')
     expect(b.rows).toBe(6141)
-    expect(calls).toEqual(['POST /v1/oauth/token', `POST /v1/projects/${ref}/database/query`, `GET /v1/projects/${ref}/config/database/pooler`, `POST /v1/projects/${ref}/database/query`, `GET /v1/projects/${ref}/functions`, `GET /v1/projects/${ref}`, 'GET /v1/organizations/acme-org'])
+    // The status read (pause guard) comes first, right after the token refresh.
+    expect(calls).toEqual(['POST /v1/oauth/token', `GET /v1/projects/${ref}`, `POST /v1/projects/${ref}/database/query`, `GET /v1/projects/${ref}/config/database/pooler`, `POST /v1/projects/${ref}/database/query`, `GET /v1/projects/${ref}/functions`, `GET /v1/projects/${ref}`, 'GET /v1/organizations/acme-org'])
     // The Supabase plan is kept for the egress note; the uncompressed dump size for the estimate.
     expect(m.projects.get('u1/p4')!.supabasePlan).toBe('free')
     expect(b.rawBytes).toBeGreaterThan(b.bytes!)

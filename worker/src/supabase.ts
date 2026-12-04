@@ -200,3 +200,20 @@ export async function organizationPlan(token: string, ref: string, f: Fetch = fe
     return null
   }
 }
+
+/**
+ * The project's status (GET /v1/projects/{ref}, projects:read): ACTIVE_HEALTHY, INACTIVE (paused), PAUSING,
+ * COMING_UP, RESTORING, … (the enum in https://api.supabase.com/api/v1-json). The API offers no "will be paused
+ * soon" signal; Supabase emails the owner about that itself.
+ */
+export async function projectStatus(token: string, ref: string, f: Fetch = fetch): Promise<string | null> {
+  const p = await call<{ status?: string }>(f, `/v1/projects/${encodeURIComponent(ref)}`, { headers: bearer(token) }, 'project status')
+  return typeof p.status === 'string' ? p.status : null
+}
+
+/** Runs one read-only SELECT through the Management API (database:write is the scope this endpoint asks for). */
+export async function selectRows(token: string, ref: string, sql: string, f: Fetch = fetch): Promise<Record<string, unknown>[]> {
+  if (!/^\s*(select|with)\b/i.test(sql)) throw new Error('only SELECT queries')
+  const r = await query<unknown>(token, ref, sql, f, 'cron query')
+  return Array.isArray(r) ? (r as Record<string, unknown>[]) : []
+}

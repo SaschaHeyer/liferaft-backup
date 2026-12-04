@@ -6,6 +6,7 @@
  *   secrets/{pid}                          ProjectSecret  (KMS ciphertext only; server only, never readable by clients)
  * Times are epoch milliseconds.
  */
+import type { CronState } from './cron.js'
 import type { DrillTable } from './drill.js'
 import type { ColumnInfo, TableCount } from './manifest.js'
 import type { StagingSpec } from './staging.js'
@@ -21,6 +22,8 @@ export interface PlanLimits {
   files: boolean
   /** Edge Function copies (code, metadata, secret names) with Connect with Supabase: Solo and Agency only */
   functions: boolean
+  /** pg_cron monitor (failed or missed jobs by email): Solo and Agency only */
+  cron: boolean
   /** Fair use, per account: the newest compressed copy (.sql.gz) of every project, added up */
   dbAllowanceBytes: number
   /** Fair use, per account: Storage files kept across all projects */
@@ -32,9 +35,9 @@ export interface PlanLimits {
 const GB = 1_000_000_000
 
 export const LIMITS: Record<Tier, PlanLimits> = {
-  free: { projects: 1, backupEveryDays: 7, retentionDays: 7, drillEveryDays: 7, files: false, functions: false, dbAllowanceBytes: 0.5 * GB, filesAllowanceBytes: 0, seats: 1 },
-  solo: { projects: 5, backupEveryDays: 1, retentionDays: 30, drillEveryDays: 7, files: true, functions: true, dbAllowanceBytes: 2 * GB, filesAllowanceBytes: 25 * GB, seats: 1 },
-  agency: { projects: 30, backupEveryDays: 1, retentionDays: 90, drillEveryDays: 7, files: true, functions: true, dbAllowanceBytes: 4 * GB, filesAllowanceBytes: 100 * GB, seats: 10 },
+  free: { projects: 1, backupEveryDays: 7, retentionDays: 7, drillEveryDays: 7, files: false, functions: false, cron: false, dbAllowanceBytes: 0.5 * GB, filesAllowanceBytes: 0, seats: 1 },
+  solo: { projects: 5, backupEveryDays: 1, retentionDays: 30, drillEveryDays: 7, files: true, functions: true, cron: true, dbAllowanceBytes: 2 * GB, filesAllowanceBytes: 25 * GB, seats: 1 },
+  agency: { projects: 30, backupEveryDays: 1, retentionDays: 90, drillEveryDays: 7, files: true, functions: true, cron: true, dbAllowanceBytes: 4 * GB, filesAllowanceBytes: 100 * GB, seats: 10 },
 }
 
 export interface RunSummary {
@@ -103,6 +106,31 @@ export interface ProjectDoc {
   /** true while the estimate is above the threshold and that crossing was emailed; cleared when it drops below */
   egressOver?: boolean
   running: { kind: 'backup' | 'drill' | 'restore'; since: number } | null
+
+  // ---- Pause guard: Supabase pauses Free projects after a week of low activity (not the plan pause in `status`).
+  /** The project status from the Supabase Management API (ACTIVE_HEALTHY, INACTIVE, COMING_UP, …), Connect with Supabase only */
+  supabaseStatus?: string | null
+  statusCheckedAt?: number
+  /** Set while the Supabase project is paused (or, with a connection string, looks paused): when we first saw it */
+  pausedSince?: number | null
+  /** 'api': Supabase said INACTIVE. 'connection': two backups in a row could not reach the database the way a paused project fails. */
+  pauseSource?: 'api' | 'connection'
+  /** the pausedSince value whose email went out (one email per pause) */
+  pauseMailFor?: number
+  /** when the project came back after the last pause (no cron run counts as missed before it) */
+  resumedAt?: number
+  /** connection string projects: backups in a row that failed the way a paused project fails, and when the first did */
+  pauseFails?: number
+  pauseFailSince?: number
+  /** the next hourly look at the project through the Management API (status, cron); Connect with Supabase only */
+  nextWatchAt?: number
+
+  // ---- pg_cron monitor (Solo and Agency)
+  /** The plan includes the cron monitor (set like filesPlan). Missing on older projects: follows functionsPlan. */
+  cronPlan?: boolean
+  /** false: the owner muted cron emails (the dashboard still shows the jobs). Missing: on. */
+  cronAlerts?: boolean
+  cron?: CronState | null
 }
 
 export interface EdgeFunctionsSummary {
@@ -122,6 +150,21 @@ export interface EdgeFunctionsSummary {
 
 /** Edge Functions are copied when the project is connected with Supabase and the plan includes them. */
 export const functionsAllowed = (p: Pick<ProjectDoc, 'functionsPlan' | 'filesPlan'>) => p.functionsPlan ?? p.filesPlan !== false
+
+/** The pg_cron monitor runs when the plan includes it (missing on older projects: same plans as Edge Functions). */
+export const cronAllowed = (p: Pick<ProjectDoc, 'cronPlan' | 'functionsPlan' | 'filesPlan'>) => p.cronPlan ?? functionsAllowed(p)
+
+/** Supabase project statuses that mean "paused": INACTIVE (paused) and PAUSING (on its way there). */
+export const PAUSED_STATUSES = ['INACTIVE', 'PAUSING']
+/** Statuses that mean the database is up again. */
+export const UP_STATUSES = ['ACTIVE_HEALTHY', 'ACTIVE_UNHEALTHY']
+/** How often the Management API status is read (the hourly tick reads it at most this often per project). */
+export const STATUS_EVERY_MS = 6 * 3_600_000
+/**
+ * How a paused Supabase project fails a connection: the pooler (Supavisor) answers "Tenant or user not found", the
+ * direct host no longer resolves. Only counted for projects that connected before (a typo fails the same way).
+ */
+export const PAUSE_LIKE = /tenant or user not found|enotfound|could not translate host name|getaddrinfo|project is paused/i
 
 export type BackupFrequency = 'daily' | 'weekly'
 export const FREQUENCIES: BackupFrequency[] = ['daily', 'weekly']
@@ -151,7 +194,8 @@ export interface ProjectSecret {
 export interface RunDoc {
   id: string
   kind: 'backup' | 'drill' | 'restore'
-  status: 'running' | 'ok' | 'failed'
+  /** 'skipped' is only returned (a paused Supabase project is not backed up), never stored */
+  status: 'running' | 'ok' | 'failed' | 'skipped'
   startedAt: number
   finishedAt?: number
   durationMs?: number
