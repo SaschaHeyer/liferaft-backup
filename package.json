@@ -1,8 +1,7 @@
 {
-  "name": "liferaft-cli-monorepo",
+  "name": "liferaft-cli",
   "version": "0.1.0",
-  "private": true,
-  "description": "Back up a Supabase database and prove it restores.",
+  "description": "Back up a Supabase database and prove the copy restores: pg_dump with row counts and a restore drill. Hosted at liferaftbackups.com.",
   "type": "module",
   "license": "FSL-1.1-MIT",
   "bin": {
@@ -32,5 +31,23 @@
   },
   "dependencies": {
     "pg": "^8.23.1"
-  }
+  },
+  "keywords": [
+    "supabase",
+    "postgres",
+    "backup",
+    "pg_dump",
+    "restore",
+    "disaster-recovery",
+    "cli"
+  ],
+  "homepage": "https://liferaftbackups.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SaschaHeyer/liferaft-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/SaschaHeyer/liferaft-cli/issues"
+  },
+  "author": "Sascha Heyer"
 }
