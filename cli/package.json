@@ -1,11 +1,11 @@
 {
-  "name": "liferaft-backup",
+  "name": "liferaft-cli",
   "version": "0.1.0",
   "description": "Back up a Supabase Postgres database with pg_dump and prove the copy restores: every table's rows counted, before and after.",
   "license": "FSL-1.1-MIT",
   "type": "module",
   "bin": {
-    "liferaft-backup": "dist/src/cli.js"
+    "liferaft": "dist/src/cli.js"
   },
   "files": [
     "dist/src",
@@ -39,11 +39,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/SaschaHeyer/liferaft-backup.git",
+    "url": "git+https://github.com/SaschaHeyer/liferaft-cli.git",
     "directory": "cli"
   },
-  "homepage": "https://github.com/SaschaHeyer/liferaft-backup#readme",
+  "homepage": "https://liferaftbackups.com",
   "bugs": {
-    "url": "https://github.com/SaschaHeyer/liferaft-backup/issues"
+    "url": "https://github.com/SaschaHeyer/liferaft-cli/issues"
   }
 }

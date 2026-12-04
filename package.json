@@ -1,12 +1,12 @@
 {
-  "name": "liferaft-backup-repo",
+  "name": "liferaft-cli-monorepo",
   "version": "0.1.0",
   "private": true,
   "description": "Back up a Supabase database and prove it restores.",
   "type": "module",
   "license": "FSL-1.1-MIT",
   "bin": {
-    "liferaft-backup": "bin/liferaft-backup.js"
+    "liferaft": "bin/liferaft.js"
   },
   "files": [
     "bin",

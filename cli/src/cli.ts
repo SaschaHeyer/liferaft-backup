@@ -1,33 +1,35 @@
 #!/usr/bin/env node
 /**
- * liferaft-backup: the same dump and restore drill the hosted Liferaft runs every night, on your own machine.
+ * liferaft: the same dump and restore drill the hosted Liferaft runs every night, on your own machine.
  *
- *   npx liferaft-backup snippet                     SQL for a read-only backup role (bypassrls + pg_read_all_data)
- *   npx liferaft-backup dump <connection> [-o file]  pg_dump with exact row counts from the same snapshot
- *   npx liferaft-backup drill <file.sql.gz>          restore into a throwaway Postgres and count every row again
+ *   liferaft snippet                     SQL for a read-only backup role (bypassrls + pg_read_all_data)
+ *   liferaft dump <connection> [-o file]  pg_dump with exact row counts from the same snapshot
+ *   liferaft drill <file.sql.gz>          restore into a throwaway Postgres and count every row again
+ *
+ * Run it without installing: npx github:SaschaHeyer/liferaft-cli <command>
  *
  * Needs the Postgres binaries (pg_dump, psql, initdb, pg_ctl, postgres) of the server's major version or newer.
- * Functional Source License (FSL-1.1-MIT). https://github.com/SaschaHeyer/liferaft-backup
+ * Functional Source License (FSL-1.1-MIT). https://github.com/SaschaHeyer/liferaft-cli
  */
 import { randomBytes } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { basename } from 'node:path'
 import { checkAccess, drill, dumpDatabase, fmt, maskConn, parseConn, type Manifest } from 'liferaft-worker'
 
-export const HELP = `liferaft-backup: back up a Supabase (or any Postgres) database and prove the copy restores.
+export const HELP = `liferaft: back up a Supabase (or any Postgres) database and prove the copy restores.
 
 Usage:
-  liferaft-backup snippet
+  liferaft snippet
       Print the SQL for a read-only backup role. Run it in the Supabase SQL editor.
-  liferaft-backup dump <postgresql://…> [-o backup.sql.gz]
+  liferaft dump <postgresql://…> [-o backup.sql.gz]
       Dump schema and data (including auth and storage) to a gzip file, plus <file>.manifest.json with the exact
       row count of every table, taken in the same snapshot as the dump.
-  liferaft-backup drill <backup.sql.gz> [--manifest <file>]
+  liferaft drill <backup.sql.gz> [--manifest <file>]
       Restore the dump into a throwaway Postgres started on the spot and compare every table's rows with the
       manifest. Exits with 1 when anything does not match.
 
 Tip: pass the connection string in the LIFERAFT_DB environment variable instead of the command line, so it does not
-end up in your shell history: LIFERAFT_DB=postgresql://… liferaft-backup dump -o backup.sql.gz
+end up in your shell history: LIFERAFT_DB=postgresql://… liferaft dump -o backup.sql.gz
 
 Hosted, nightly and with weekly drills: https://liferaftbackups.com`
 
@@ -79,12 +81,12 @@ export async function main(argv: string[], io: Io = consoleIo): Promise<number> 
     parseConn(conn)
     io.err(`Connecting to ${maskConn(conn)}`)
     const a = await checkAccess(conn)
-    if (!a.bypassRls) io.err(`Warning: ${a.user} cannot bypass row level security; pg_dump will stop at the first table with RLS. Run "liferaft-backup snippet".`)
+    if (!a.bypassRls) io.err(`Warning: ${a.user} cannot bypass row level security; pg_dump will stop at the first table with RLS. Run "liferaft snippet".`)
     const { manifest, durationMs } = await dumpDatabase({ conn, outFile })
     await writeFile(`${outFile.replace(/\.sql\.gz$/, '')}.manifest.json`, JSON.stringify(manifest, null, 2))
     io.out(`${fmt(manifest.totalRows)} rows in ${manifest.tables.length} tables from Postgres ${manifest.serverVersion}, ${(manifest.bytes / 1e6).toFixed(1)} MB in ${(durationMs / 1000).toFixed(1)} s`)
     io.out(`${manifest.consistent ? 'Counts and dump share one snapshot.' : 'No snapshot (transaction pooler?): counts were taken just before the dump.'}`)
-    io.out(`Wrote ${outFile} and ${basename(outFile.replace(/\.sql\.gz$/, ''))}.manifest.json. Check it restores: liferaft-backup drill ${outFile}`)
+    io.out(`Wrote ${outFile} and ${basename(outFile.replace(/\.sql\.gz$/, ''))}.manifest.json. Check it restores: liferaft drill ${outFile}`)
     return 0
   }
   if (cmd === 'drill') {

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="84" viewBox="0 0 300 84" role="img" aria-label="Liferaft">
+<rect width="300" height="84" rx="20" fill="#14212b"/>
+<circle cx="50" cy="42" r="17" fill="none" stroke="#f2541b" stroke-width="10"/>
+<circle cx="50" cy="42" r="4.5" fill="#ffc93c"/>
+<text x="84" y="55" fill="#fff4e6" font-family="'Bricolage Grotesque', -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="38" font-weight="800" letter-spacing="-0.8">Liferaft</text>
+</svg>

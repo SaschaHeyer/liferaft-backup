@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Entry point for running the CLI straight from GitHub (npx github:SaschaHeyer/liferaft-backup). There the worker is a
+// Entry point for running the CLI straight from GitHub (npx github:SaschaHeyer/liferaft-cli). There the worker is a
 // folder next to the CLI, not an installed package, so `liferaft-worker` is resolved to it here.
 import * as nodeModule from 'node:module'
 

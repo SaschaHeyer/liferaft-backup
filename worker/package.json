@@ -24,8 +24,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/SaschaHeyer/liferaft-backup.git",
+    "url": "git+https://github.com/SaschaHeyer/liferaft-cli.git",
     "directory": "worker"
   },
-  "homepage": "https://github.com/SaschaHeyer/liferaft-backup#readme"
+  "homepage": "https://github.com/SaschaHeyer/liferaft-cli#readme"
 }

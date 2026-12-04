@@ -12,11 +12,11 @@ const capture = () => {
   return { io: { out: (s: string) => void out.push(s), err: (s: string) => void err.push(s) }, out, err }
 }
 
-describe('liferaft-backup', () => {
+describe('liferaft', () => {
   it('prints help and the role snippet', async () => {
     const c = capture()
     expect(await main(['--help'], c.io)).toBe(0)
-    expect(c.out[0]).toMatch(/^liferaft-backup:/)
+    expect(c.out[0]).toMatch(/^liferaft:/)
     const s = snippet('pw-123')
     expect(s).toContain("create role liferaft_backup with login password 'pw-123' bypassrls;")
     expect(s).toContain('grant pg_read_all_data to liferaft_backup;')
