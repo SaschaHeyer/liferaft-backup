@@ -18,18 +18,22 @@ export interface PlanLimits {
   drillEveryDays: number
   /** Storage file copies: Solo and Agency only (buckets can be large) */
   files: boolean
+  /** Edge Function copies (code, metadata, secret names) with Connect with Supabase: Solo and Agency only */
+  functions: boolean
   /** Fair use, per account: the newest compressed copy (.sql.gz) of every project, added up */
   dbAllowanceBytes: number
   /** Fair use, per account: Storage files kept across all projects */
   filesAllowanceBytes: number
+  /** People who can use the account, the owner included. Only Agency can invite team members. */
+  seats: number
 }
 
 const GB = 1_000_000_000
 
 export const LIMITS: Record<Tier, PlanLimits> = {
-  free: { projects: 1, backupEveryDays: 7, retentionDays: 7, drillEveryDays: 7, files: false, dbAllowanceBytes: 0.5 * GB, filesAllowanceBytes: 0 },
-  solo: { projects: 5, backupEveryDays: 1, retentionDays: 30, drillEveryDays: 7, files: true, dbAllowanceBytes: 2 * GB, filesAllowanceBytes: 25 * GB },
-  agency: { projects: 30, backupEveryDays: 1, retentionDays: 90, drillEveryDays: 7, files: true, dbAllowanceBytes: 4 * GB, filesAllowanceBytes: 100 * GB },
+  free: { projects: 1, backupEveryDays: 7, retentionDays: 7, drillEveryDays: 7, files: false, functions: false, dbAllowanceBytes: 0.5 * GB, filesAllowanceBytes: 0, seats: 1 },
+  solo: { projects: 5, backupEveryDays: 1, retentionDays: 30, drillEveryDays: 7, files: true, functions: true, dbAllowanceBytes: 2 * GB, filesAllowanceBytes: 25 * GB, seats: 1 },
+  agency: { projects: 30, backupEveryDays: 1, retentionDays: 90, drillEveryDays: 7, files: true, functions: true, dbAllowanceBytes: 4 * GB, filesAllowanceBytes: 100 * GB, seats: 10 },
 }
 
 export interface RunSummary {
@@ -39,6 +43,10 @@ export interface RunSummary {
   rows?: number
   tables?: number
   bytes?: number
+  /** backup: bytes pg_dump streamed out of the database before gzip (what the run read from Supabase). Missing on older runs. */
+  rawBytes?: number
+  /** backup: Storage file bytes copied in this run (only new or changed files) */
+  filesBytes?: number
   error?: string
 }
 
@@ -53,6 +61,16 @@ export interface ProjectDoc {
   role: string
   serverVersion: string | null
   createdAt: number
+  /**
+   * How often the owner wants backups: 'daily' (the paid plans' default) or 'weekly' (less egress on the Supabase
+   * bill). Missing: 'daily'. The plan still caps it: Free is weekly whatever this says (backupEveryDaysFor).
+   */
+  frequency?: BackupFrequency
+  /**
+   * The Supabase organization's plan ('free', 'pro', 'team', …), read with Connect with Supabase when the authorization
+   * allows it (organizations:read). Missing or null: unknown.
+   */
+  supabasePlan?: string | null
   /** paused: over the plan's project limit (after a downgrade); not backed up until it fits again */
   status: 'active' | 'error' | 'paused'
   backupEveryDays: number
@@ -66,6 +84,10 @@ export interface ProjectDoc {
   files: boolean
   /** The plan allows Storage copies (set from LIMITS on create and on every plan change). Missing on older projects: allowed. */
   filesPlan?: boolean
+  /** The plan allows Edge Function copies (set like filesPlan). Missing on older projects: follows filesPlan (same plans). */
+  functionsPlan?: boolean
+  /** The Edge Functions of the newest backup that copied them (Connect with Supabase only), for the project page */
+  edgeFunctions?: EdgeFunctionsSummary | null
   /** Measured after every successful backup (after prune). Missing until the first backup that measures. */
   usage?: StorageUsage
   /**
@@ -74,8 +96,36 @@ export interface ProjectDoc {
    * before the setting existed: treat as 'all' (what they got so far). Failures are emailed either way.
    */
   reports?: ReportMode
+  /** The egress heads-up email: when it was last sent and the monthly estimate it named */
+  egressWarnedAt?: number
+  egressWarnedBytes?: number
+  /** true while the estimate is above the threshold and that crossing was emailed; cleared when it drops below */
+  egressOver?: boolean
   running: { kind: 'backup' | 'drill'; since: number } | null
 }
+
+export interface EdgeFunctionsSummary {
+  at: number
+  runId: string
+  /** functions stored with this backup */
+  count: number
+  bytes: number
+  slugs: string[]
+  /** secret names to set again after a restore (never values) */
+  secrets: string[]
+  /** functions that could not be downloaded */
+  failed: number
+  /** set when nothing could be copied, e.g. "Reconnect with Supabase to allow …" */
+  error?: string
+}
+
+/** Edge Functions are copied when the project is connected with Supabase and the plan includes them. */
+export const functionsAllowed = (p: Pick<ProjectDoc, 'functionsPlan' | 'filesPlan'>) => p.functionsPlan ?? p.filesPlan !== false
+
+export type BackupFrequency = 'daily' | 'weekly'
+export const FREQUENCIES: BackupFrequency[] = ['daily', 'weekly']
+/** Days between backups: the user's choice, never more often than the plan allows (Free: weekly). */
+export const backupEveryDaysFor = (tier: Tier, frequency: BackupFrequency | undefined): number => Math.max(LIMITS[tier].backupEveryDays, frequency === 'weekly' ? 7 : 1)
 
 export type ReportMode = 'issues' | 'all'
 export const REPORT_MODES: ReportMode[] = ['issues', 'all']
@@ -105,6 +155,8 @@ export interface RunDoc {
   /** backup: the object path of the .sql.gz in the bucket */
   object?: string
   bytes?: number
+  /** backup: bytes pg_dump streamed before gzip (read from the database). Missing on older runs. */
+  rawBytes?: number
   rows?: number
   tables?: number
   serverVersion?: string
@@ -113,7 +165,11 @@ export interface RunDoc {
   /** backup: biggest tables first, at most 300 */
   tableCounts?: TableCount[]
   files?: { files: number; copied: number; skipped: number; bytes: number; failed: number }
+  /** backup: Edge Functions copied with it (manifest = object path of functions/<stamp>/manifest.json) */
+  functions?: { count: number; bytes: number; failed: number; secrets: number; manifest?: string; error?: string }
   drill?: {
+    /** Edge Function bundles checked against their SHA-256 (when the backup copied any) */
+    functions?: { count: number; intact: number; failed: string[] }
     passed: boolean
     backupRunId: string
     backupAt: number
@@ -130,6 +186,8 @@ export interface RunDoc {
 export interface AccessEntry {
   at: number
   actor: 'worker' | 'api' | 'you'
+  /** For actions by a person (actor 'you'): the email of whoever did it, the owner or a team member. Missing on older entries. */
+  by?: string
   /** short, e.g. "pg_dump", "login role created", "download link" */
   action: string
   detail: string
@@ -203,3 +261,67 @@ export function accountUsage(projects: Pick<ProjectDoc, 'usage' | 'lastBackup'>[
 }
 
 export const objectPrefix = (uid: string, pid: string) => `${uid}/${pid}/`
+
+/**
+ * Egress: every backup reads the whole database out of Supabase (pg_dump, uncompressed), which counts on the
+ * customer's Supabase bill. Supabase Free includes 5 GB a month, so above 4 GB from backups alone the app's own
+ * traffic likely tips it over. web/src/app/types.ts mirrors this (the web image does not ship the worker).
+ */
+export const EGRESS_WARN_BYTES = 4e9
+/** Plain SQL compresses about 7:1 with gzip; used only when a run did not measure the uncompressed size. */
+export const SQL_GZIP_RATIO = 7
+
+export interface EgressEstimate {
+  /** bytes read from Supabase per month */
+  monthlyBytes: number
+  /** per backup: the database (uncompressed) and the Storage files copied */
+  dbBytes: number
+  filesBytes: number
+  backupsPerMonth: number
+  /** true when the database size is a guess from the compressed copy */
+  estimated: boolean
+}
+
+/**
+ * What backups read from Supabase per month: the database's uncompressed dump on every backup, plus the Storage
+ * files the last run copied (only new or changed files) on every backup. Drills restore from our copy and read
+ * nothing from Supabase. Null before the first good backup.
+ */
+export function egressEstimate(p: Pick<ProjectDoc, 'lastBackup' | 'usage' | 'backupEveryDays'>): EgressEstimate | null {
+  const last = p.lastBackup?.ok ? p.lastBackup : null
+  const compressed = p.usage?.newestBytes ?? last?.bytes
+  const raw = last?.rawBytes
+  if (raw == null && compressed == null) return null
+  const dbBytes = raw ?? compressed! * SQL_GZIP_RATIO
+  const filesBytes = last?.filesBytes ?? 0
+  const backupsPerMonth = 30 / Math.max(1, p.backupEveryDays)
+  return { monthlyBytes: Math.round((dbBytes + filesBytes) * backupsPerMonth), dbBytes, filesBytes, backupsPerMonth, estimated: raw == null }
+}
+
+/** Above the threshold on a Supabase project that is on Free, or whose plan we could not read. Paid plans include 250 GB. */
+export function egressAtRisk(e: EgressEstimate | null, supabasePlan: string | null | undefined): boolean {
+  return !!e && e.monthlyBytes > EGRESS_WARN_BYTES && (supabasePlan == null || supabasePlan === 'free')
+}
+
+/**
+ * Whether to send the egress heads-up now, and the fields to store. Once per crossing: sent when the estimate first
+ * goes above the threshold, again only after it dropped below and crossed again, and never twice within 30 days
+ * (a crossing inside that window waits until it ends, if it is still above then).
+ */
+export function egressMailDue(
+  p: Pick<ProjectDoc, 'egressWarnedAt' | 'egressOver'>,
+  atRisk: boolean,
+  monthlyBytes: number,
+  now: number,
+): { send: boolean; fields: Partial<Pick<ProjectDoc, 'egressWarnedAt' | 'egressWarnedBytes' | 'egressOver'>> } {
+  if (!atRisk) return { send: false, fields: p.egressOver ? { egressOver: false } : {} }
+  if (p.egressOver) return { send: false, fields: {} }
+  if (p.egressWarnedAt != null && now - p.egressWarnedAt < 30 * 86_400_000) return { send: false, fields: {} }
+  return { send: true, fields: { egressOver: true, egressWarnedAt: now, egressWarnedBytes: monthlyBytes } }
+}
+
+/** "4.2 GB" style, decimal units like the plans (1 GB = 1e9), one decimal. */
+export function gbText(n: number): string {
+  const one = (v: number, u: string) => `${v.toFixed(1).replace(/\.0$/, '')} ${u}`
+  return n < 1e6 ? one(n / 1e3, 'kB') : n < 1e9 ? one(n / 1e6, 'MB') : one(n / 1e9, 'GB')
+}

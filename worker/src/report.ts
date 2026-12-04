@@ -1,5 +1,5 @@
 import { fmt } from './manifest.js'
-import type { RunDoc } from './model.js'
+import { gbText, type EgressEstimate, type RunDoc } from './model.js'
 
 /**
  * The emails the worker sends: the drill report and run failures. Same look as the account emails (api/src/emails.ts):
@@ -13,7 +13,7 @@ export interface Mail {
   text: string
 }
 
-const C = { ink: '#14212B', soft: '#5A4A3E', paper: '#FFF4E6', card: '#FFFFFF', rule: '#EAD9C2', flare: '#F2541B', ok: '#1F6B5A', okBg: '#E3F1EC', bad: '#B3261E', badBg: '#FBE7E5' }
+const C = { ink: '#14212B', soft: '#5A4A3E', paper: '#FFF4E6', card: '#FFFFFF', rule: '#EAD9C2', flare: '#F2541B', ok: '#1F6B5A', okBg: '#E3F1EC', bad: '#B3261E', badBg: '#FBE7E5', warn: '#8A5A00', warnBg: '#FDF0D5' }
 const FOOT = 'Liferaft · Sascha Heyer · hello@liferaftbackups.com'
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
@@ -28,7 +28,7 @@ const when = (ms: number) => {
 }
 const signed = (n: number) => (n > 0 ? `+${fmt(n)}` : `−${fmt(-n)}`)
 
-type Tone = 'ok' | 'bad'
+type Tone = 'ok' | 'bad' | 'warn'
 
 interface Body {
   subject: string
@@ -58,7 +58,7 @@ function steps(items: string[]): string {
 }
 
 function layout(b: Body): string {
-  const pill = b.tone === 'ok' ? `background:${C.okBg};color:${C.ok};` : `background:${C.badBg};color:${C.bad};`
+  const pill = b.tone === 'ok' ? `background:${C.okBg};color:${C.ok};` : b.tone === 'warn' ? `background:${C.warnBg};color:${C.warn};` : `background:${C.badBg};color:${C.bad};`
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>${esc(b.subject)}</title></head>
 <body style="margin:0;padding:0;background:${C.paper};font-family:Helvetica,Arial,sans-serif;">
@@ -123,6 +123,8 @@ export function drillMail(o: { projectName: string; projectId: string; run: RunD
   const bad = d.tables.filter((t) => !t.ok)
   const missingRows = bad.reduce((s, t) => s + Math.max(0, t.expected - (t.restored ?? 0)), 0)
   const reason = `You get this because Liferaft runs restore drills for ${o.projectName}. Change which emails you get on the project page.`
+  const fn = d.functions
+  const fnLine = fn ? (fn.failed.length ? `${fn.failed.length} of ${fn.count} damaged` : `${fmt(fn.count)}, all intact`) : null
 
   if (d.passed) {
     const subject = `Drill passed: ${fmt(d.restoredRows)} rows came back (${o.projectName})`
@@ -137,6 +139,7 @@ export function drillMail(o: { projectName: string; projectId: string; run: RunD
         facts([
           ['Copy tested', when(d.backupAt)],
           ['Tables', `${fmt(d.tables.length)}, all matching`],
+          ...(fnLine ? [['Edge Functions', fnLine] as [string, string]] : []),
           ['Restore took', dur(o.run.durationMs ?? 0)],
           ['Since the last report', accessLine(o.access)],
         ]),
@@ -149,6 +152,7 @@ export function drillMail(o: { projectName: string; projectId: string; run: RunD
       '',
       `Copy tested: ${when(d.backupAt)}`,
       `Tables: ${d.tables.length}, all matching`,
+      ...(fnLine ? [`Edge Functions: ${fnLine}`] : []),
       `Restore took: ${dur(o.run.durationMs ?? 0)}`,
       `Since the last report: ${accessLine(o.access)}`,
       '',
@@ -160,10 +164,16 @@ export function drillMail(o: { projectName: string; projectId: string; run: RunD
     return { subject, html, text }
   }
 
+  const badFns = fn?.failed ?? []
   const heading =
-    bad.length === 1
-      ? `${bad[0].schema}.${bad[0].name} did not restore completely.`
-      : `${bad.length} tables did not restore completely.`
+    bad.length === 0 && badFns.length
+      ? `${badFns.length === 1 ? `The Edge Function ${badFns[0]} does` : `${badFns.length} Edge Functions do`} not match the stored checksum.`
+      : bad.length === 1
+        ? `${bad[0].schema}.${bad[0].name} did not restore completely.`
+        : `${bad.length} tables did not restore completely.`
+  const fnBlock = badFns.length
+    ? [p(`Edge Functions that no longer match the checksum taken at backup time: <b>${esc(badFns.slice(0, 8).join(', '))}</b>${badFns.length > 8 ? ` and ${badFns.length - 8} more` : ''}.`)]
+    : []
   const subject = `Action needed: restore drill failed for ${o.projectName}`
   const lostLine = missingRows ? ` ${fmt(missingRows)} row${missingRows === 1 ? '' : 's'} that were in your database at backup time did not come back.` : ''
   const todo = [
@@ -179,9 +189,14 @@ export function drillMail(o: { projectName: string; projectId: string; run: RunD
     blocks: [
       p(`We restored your copy of ${esc(when(d.backupAt))} and counted every table.${esc(lostLine)} <b>Your live Supabase database is not affected</b>, but this copy can't be trusted for a restore.`),
       steps(todo),
-      p('Tables that differ:', `font-size:13px;font-weight:700;letter-spacing:0.6px;text-transform:uppercase;color:${C.soft};margin:6px 0 8px;`),
-      problemTables(bad),
-      p(`${fmt(d.tables.length - bad.length)} other tables matched.`, `font-size:14px;color:${C.soft};`),
+      ...fnBlock,
+      ...(bad.length
+        ? [
+            p('Tables that differ:', `font-size:13px;font-weight:700;letter-spacing:0.6px;text-transform:uppercase;color:${C.soft};margin:6px 0 8px;`),
+            problemTables(bad),
+            p(`${fmt(d.tables.length - bad.length)} other tables matched.`, `font-size:14px;color:${C.soft};`),
+          ]
+        : [p(`All ${fmt(d.tables.length)} tables matched.`, `font-size:14px;color:${C.soft};`)]),
     ],
     button: { label: 'Open the project', url },
     reason,
@@ -195,7 +210,8 @@ export function drillMail(o: { projectName: string; projectId: string; run: RunD
     '1. Press "Back up now" on the project page, then "Run a drill".',
     "2. If it fails the same way, reply to this email and we'll look at it with you.",
     '',
-    'Tables that differ:',
+    ...(badFns.length ? [`Edge Functions that do not match their checksum: ${badFns.join(', ')}`, ''] : []),
+    bad.length ? 'Tables that differ:' : `All ${d.tables.length} tables matched.`,
     ...bad.slice(0, 8).map((t) => `- ${t.schema}.${t.name}: ${fmt(t.expected)} in the backup, ${t.restored === null ? 'none' : fmt(t.restored)} restored`),
     ...(bad.length > 8 ? [`- and ${bad.length - 8} more`] : []),
     '',
@@ -274,6 +290,64 @@ export function failureMail(o: { projectName: string; projectId: string; kind: '
     ...x.todo.map((t, i) => `${i + 1}. ${strip(t)}`),
     '',
     `Error: ${o.error}`,
+    '',
+    `Open the project: ${url}`,
+    '',
+    reason,
+    FOOT,
+  ].join('\n')
+  return { subject, html, text }
+}
+
+/**
+ * The egress heads-up: this project's backups alone read about 4 GB or more a month from Supabase, close to Supabase
+ * Free's 5 GB once the app's own traffic is added. Sent once per crossing (model.ts egressMailDue), whatever the report
+ * setting. Calm: it is a cost note, not a failure.
+ */
+export function egressMail(o: { projectName: string; projectId: string; estimate: EgressEstimate; backupEveryDays: number; supabasePlan: string | null; appUrl: string }): Mail {
+  const url = `${o.appUrl}/app/projects/${o.projectId}#backup-frequency`
+  const e = o.estimate
+  const runs = Math.round(e.backupsPerMonth)
+  const daily = o.backupEveryDays < 7
+  const subject = `${o.projectName} may exceed Supabase Free's egress`
+  const filesPart = e.filesBytes > 0 ? ` plus ${gbText(e.filesBytes)} of changed Storage files` : ''
+  const intro = `Each backup reads the whole database out of Supabase, which counts as egress on your Supabase bill. ${o.projectName} is ${gbText(e.dbBytes)} uncompressed${filesPart}, backed up ${runs} times a month: about ${gbText(e.monthlyBytes)} a month. Supabase Free includes 5 GB a month, and your app's own traffic comes on top.`
+  const planNote = o.supabasePlan === 'free' ? '' : ' We could not read the Supabase plan of this project. If it is on a paid Supabase plan (250 GB included), you can ignore this.'
+  const weeklyBytes = Math.round((e.dbBytes + e.filesBytes) * (30 / 7))
+  const todo = [
+    ...(daily ? [`Switch this project to weekly backups on the project page: about ${gbText(weeklyBytes)} a month (4 backups).`] : []),
+    'Or upgrade the Supabase project to a paid plan if daily copies matter to you (250 GB of egress included).',
+  ]
+  const reason = `You get this because Liferaft backs up ${o.projectName}. We send it once when the estimate goes above 4 GB a month, whatever your report setting.`
+  const html = layout({
+    subject,
+    preheader: `About ${gbText(e.monthlyBytes)} a month read from Supabase by backups.`,
+    tone: 'warn',
+    status: 'Heads-up',
+    heading: subject,
+    blocks: [
+      p(esc(intro + planNote)),
+      facts([
+        ['Database (uncompressed)', gbText(e.dbBytes)],
+        ['Backups per month', String(runs)],
+        ['Read from Supabase', `≈ ${gbText(e.monthlyBytes)}/month`],
+      ]),
+      steps(todo.map(esc)),
+    ],
+    button: { label: daily ? 'Switch to weekly' : 'Open the project', url },
+    reason,
+  })
+  const text = [
+    subject,
+    '',
+    intro + planNote,
+    '',
+    `Database (uncompressed): ${gbText(e.dbBytes)}`,
+    `Backups per month: ${runs}`,
+    `Read from Supabase: about ${gbText(e.monthlyBytes)}/month`,
+    '',
+    'What to do:',
+    ...todo.map((t, i) => `${i + 1}. ${t}`),
     '',
     `Open the project: ${url}`,
     '',

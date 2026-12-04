@@ -4,7 +4,7 @@ import type { JobDeps } from '../src/job.js'
 import type { AccessEntry, ProjectDoc, ProjectSecret, RunDoc } from '../src/model.js'
 import type { Mail } from '../src/report.js'
 
-/** In-memory documents and a folder as the bucket: the job runs exactly as in production, without any cloud. */
+/** In-memory Firestore and a folder as the bucket: the job runs exactly as on GCP, without GCP. */
 export function memoryDeps(bucketDir: string, extra: Partial<JobDeps> = {}) {
   const projects = new Map<string, ProjectDoc>()
   const secrets = new Map<string, ProjectSecret>()

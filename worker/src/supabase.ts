@@ -27,12 +27,35 @@ export interface LoginRole {
 
 type Fetch = typeof fetch
 
-async function call<T>(f: Fetch, path: string, init: RequestInit, what: string): Promise<T> {
+/** A Management API call that failed. 403 usually means the authorization lacks a scope (see scopeHint). */
+export class SupabaseApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+  }
+}
+
+const redact = (text: string) => text.slice(0, 200).replace(/"(password|access_token|refresh_token|value|api_key)"\s*:\s*"[^"]*"/g, '"$1":"…"')
+
+export async function call<T>(f: Fetch, path: string, init: RequestInit, what: string): Promise<T> {
   const r = await f(`${API}${path}`, init)
   const text = await r.text()
-  if (!r.ok) throw new Error(`Supabase ${what} failed: HTTP ${r.status} ${text.slice(0, 200).replace(/"(password|access_token|refresh_token)"\s*:\s*"[^"]*"/g, '"$1":"…"')}`)
+  if (!r.ok) throw new SupabaseApiError(`Supabase ${what} failed: HTTP ${r.status} ${redact(text)}`, r.status)
   return (text ? JSON.parse(text) : {}) as T
 }
+
+/** A call whose answer is not JSON (a function bundle): the raw bytes and their content type. */
+export async function callRaw(f: Fetch, path: string, init: RequestInit, what: string): Promise<{ body: Buffer; contentType: string }> {
+  const r = await f(`${API}${path}`, init)
+  if (!r.ok) throw new SupabaseApiError(`Supabase ${what} failed: HTTP ${r.status} ${redact(await r.text())}`, r.status)
+  return { body: Buffer.from(await r.arrayBuffer()), contentType: r.headers.get('content-type') ?? 'application/octet-stream' }
+}
+
+/** A 403 from the Management API: the stored authorization was granted before Liferaft asked for this permission. */
+export const isScopeError = (e: unknown): boolean => e instanceof SupabaseApiError && e.status === 403
+export const reconnectHint = (what: string) => `Reconnect with Supabase on the project page to allow Liferaft to ${what}`
 
 const basic = (id: string, secret: string) => `Basic ${Buffer.from(`${id}:${secret}`).toString('base64')}`
 
@@ -62,11 +85,11 @@ export function exchangeCode(o: { clientId: string; clientSecret: string; code: 
   )
 }
 
-const bearer = (token: string) => ({ authorization: `Bearer ${token}`, accept: 'application/json' })
+export const bearer = (token: string) => ({ authorization: `Bearer ${token}`, accept: 'application/json' })
 
 const ROLE_TTL_SECONDS = 600
 
-function query<T = unknown>(token: string, ref: string, sql: string, f: Fetch, what: string): Promise<T> {
+export function query<T = unknown>(token: string, ref: string, sql: string, f: Fetch, what: string): Promise<T> {
   return call<T>(
     f,
     `/v1/projects/${encodeURIComponent(ref)}/database/query`,
@@ -140,4 +163,21 @@ export async function storageSecretKey(token: string, ref: string, f: Fetch = fe
   const key = secret || legacy
   if (!key) throw new Error('Supabase returned no secret key for this project. Create one under Project Settings › API Keys')
   return key
+}
+
+/**
+ * The plan of the organization that owns the project ('free', 'pro', 'team', 'enterprise', …), for the egress note on
+ * the project page. GET /v1/projects/{ref} (projects:read) names the organization; GET /v1/organizations/{slug} needs
+ * organizations:read, which older authorizations may lack. Any failure: null (unknown), never an error.
+ */
+export async function organizationPlan(token: string, ref: string, f: Fetch = fetch): Promise<string | null> {
+  try {
+    const p = await call<{ organization_slug?: string; organization_id?: string }>(f, `/v1/projects/${encodeURIComponent(ref)}`, { headers: bearer(token) }, 'project')
+    const slug = p.organization_slug ?? p.organization_id
+    if (!slug) return null
+    const o = await call<{ plan?: string }>(f, `/v1/organizations/${encodeURIComponent(slug)}`, { headers: bearer(token) }, 'organization')
+    return typeof o.plan === 'string' ? o.plan : null
+  } catch {
+    return null
+  }
 }

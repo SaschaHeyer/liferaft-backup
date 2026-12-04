@@ -43,6 +43,8 @@ export interface Manifest {
   totalRows: number
   /** of the .sql.gz file */
   bytes: number
+  /** what pg_dump streamed before gzip: the plain SQL, about what the dump read from the database. Missing in older manifests. */
+  rawBytes?: number
   sha256: string
   format: 'plain-sql-gzip'
 }

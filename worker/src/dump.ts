@@ -81,6 +81,13 @@ export async function dumpDatabase(o: DumpOptions): Promise<DumpResult> {
         cb(null, chunk)
       },
     })
+    let rawBytes = 0
+    const rawMeter = new Transform({
+      transform(chunk: Buffer, _enc, cb) {
+        rawBytes += chunk.length
+        cb(null, chunk)
+      },
+    })
     const p = spawn(join(dir, 'pg_dump'), dumpArgs(snapshot), { env: { ...process.env, ...pgEnv(info) }, stdio: ['ignore', 'pipe', 'pipe'] })
     let stderr = ''
     p.stderr.on('data', (d: Buffer) => {
@@ -90,7 +97,7 @@ export async function dumpDatabase(o: DumpOptions): Promise<DumpResult> {
       p.on('error', reject)
       p.on('close', (code) => resolve(code ?? 1))
     })
-    await pipeline(p.stdout, createGzip({ level: 6 }), meter, createWriteStream(o.outFile))
+    await pipeline(p.stdout, rawMeter, createGzip({ level: 6 }), meter, createWriteStream(o.outFile))
     const code = await exited
     if (code !== 0) throw new Error(`pg_dump failed (exit ${code}): ${scrub(stderr.trim().split('\n').slice(-3).join(' '), [info.password])}`)
     await client.query('commit')
@@ -106,10 +113,11 @@ export async function dumpDatabase(o: DumpOptions): Promise<DumpResult> {
       tables,
       totalRows: tables.reduce((s, t) => s + t.rows, 0),
       bytes,
+      rawBytes,
       sha256: hash.digest('hex'),
       format: 'plain-sql-gzip',
     }
-    log('dump: done', { tables: tables.length, rows: manifest.totalRows, bytes })
+    log('dump: done', { tables: tables.length, rows: manifest.totalRows, bytes, rawBytes })
     return { manifest, durationMs: Date.now() - started }
   } finally {
     await client.end().catch(() => {})

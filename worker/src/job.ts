@@ -1,19 +1,35 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { formatConn, parseConn, scrub } from './conn.js'
 import { drill } from './drill.js'
 import { dumpDatabase } from './dump.js'
+import { backupFunctions, verifyFunctions, type FunctionsCheck, type FunctionsManifest } from './functions.js'
 import type { Manifest } from './manifest.js'
-import { objectPrefix, reportMode, stamp, type AccessEntry, type ProjectDoc, type ProjectSecret, type RunDoc, storageUsage, type StorageUsage } from './model.js'
-import { drillMail, failureMail, type Mail } from './report.js'
+import {
+  egressAtRisk,
+  egressEstimate,
+  egressMailDue,
+  functionsAllowed,
+  objectPrefix,
+  reportMode,
+  stamp,
+  type AccessEntry,
+  type EdgeFunctionsSummary,
+  type ProjectDoc,
+  type ProjectSecret,
+  type RunDoc,
+  storageUsage,
+  type StorageUsage,
+} from './model.js'
+import { drillMail, egressMail, failureMail, type Mail } from './report.js'
 import { copyStorageFiles, type StorageTarget } from './storagefiles.js'
-import { createLoginRole, deleteLoginRole, poolerHost, refreshTokens, storageSecretKey } from './supabase.js'
+import { createLoginRole, deleteLoginRole, isScopeError, organizationPlan, poolerHost, reconnectHint, refreshTokens, storageSecretKey } from './supabase.js'
 
 type Log = (msg: string, extra?: Record<string, unknown>) => void
 
-/** Everything a run touches, injected so the worker runs on any database, object store and key service (see test/memory.ts for a minimal implementation). */
+/** Everything a run touches, injected so the worker (source-available, FSL-1.1-MIT) runs on GCP (gcp.ts) or anywhere else. */
 export interface JobDeps {
   getProject(uid: string, pid: string): Promise<ProjectDoc | null>
   updateProject(uid: string, pid: string, fields: Partial<ProjectDoc>): Promise<void>
@@ -50,6 +66,8 @@ interface Creds {
   cleanup(): Promise<void>
   /** With OAuth: reads the Storage secret key through the Management API (still valid after cleanup). */
   storageKey?: () => Promise<string>
+  /** With OAuth: the Management API access token of this run (Edge Functions are read with it). */
+  api?: { token: string; ref: string }
 }
 
 /** Resolves the credentials of one run. With OAuth, a temporary read-only role that is deleted again afterwards. */
@@ -77,6 +95,7 @@ async function credentials(uid: string, pid: string, secret: ProjectSecret, deps
     conn,
     role: role.role,
     storageKey: () => storageSecretKey(tokens.access_token, ref, deps.fetch),
+    api: { token: tokens.access_token, ref },
     async cleanup() {
       try {
         await deleteLoginRole(tokens.access_token, ref, role.role, deps.fetch)
@@ -125,6 +144,7 @@ export async function runBackup(uid: string, pid: string, deps: JobDeps): Promis
       bytes: manifest.bytes,
     })
     const storageKey = creds.storageKey
+    const mgmt = creds.api
     await creds.cleanup()
     creds = null
 
@@ -148,6 +168,12 @@ export async function runBackup(uid: string, pid: string, deps: JobDeps): Promis
       await deps.access(uid, pid, { at: now(), actor: 'worker', action: 'storage copy', detail: `${r.copied} new files copied, ${r.skipped} unchanged, from ${r.buckets} buckets`, bytes: r.bytes })
     }
 
+    // Edge Functions: with Connect with Supabase and a plan that includes them. Never fails the backup.
+    let fns: { run: NonNullable<RunDoc['functions']>; summary: EdgeFunctionsSummary } | undefined
+    if (mgmt && functionsAllowed(project)) fns = await copyFunctions(uid, pid, run.id, started, mgmt, dir, deps)
+    // The Supabase plan (for the egress note on the project page): only kept when Supabase tells us.
+    const supabasePlan = mgmt ? await organizationPlan(mgmt.token, mgmt.ref, deps.fetch) : null
+
     await prune(uid, pid, project.retentionDays, deps)
     const usage = await measure(uid, pid, deps)
 
@@ -157,6 +183,7 @@ export async function runBackup(uid: string, pid: string, deps: JobDeps): Promis
       durationMs: now() - started,
       object: `${base}.sql.gz`,
       bytes: manifest.bytes,
+      ...(manifest.rawBytes != null ? { rawBytes: manifest.rawBytes } : {}),
       rows: manifest.totalRows,
       tables: manifest.tables.length,
       serverVersion: manifest.serverVersion,
@@ -164,16 +191,31 @@ export async function runBackup(uid: string, pid: string, deps: JobDeps): Promis
       sha256: manifest.sha256,
       tableCounts: [...manifest.tables].sort((a, b) => b.rows - a.rows).slice(0, 300),
       ...(files ? { files } : {}),
+      ...(fns ? { functions: fns.run } : {}),
     } satisfies Partial<RunDoc>)
     await deps.saveRun(uid, pid, run)
+    const lastBackup: ProjectDoc['lastBackup'] = {
+      runId: run.id,
+      at: started,
+      ok: true,
+      rows: run.rows,
+      tables: run.tables,
+      bytes: run.bytes,
+      ...(run.rawBytes != null ? { rawBytes: run.rawBytes } : {}),
+      ...(files ? { filesBytes: files.bytes } : {}),
+    }
+    const egress = await egressCheck(uid, pid, { ...project, lastBackup, ...(usage ? { usage } : {}), ...(supabasePlan ? { supabasePlan } : {}) }, deps)
     await deps.updateProject(uid, pid, {
       running: null,
       status: 'active',
       // A manual run also counts as the scheduled one.
       nextBackupAt: Math.max(project.nextBackupAt, started + project.backupEveryDays * 86_400_000 - 3_600_000),
       serverVersion: manifest.serverVersion,
-      lastBackup: { runId: run.id, at: started, ok: true, rows: run.rows, tables: run.tables, bytes: run.bytes },
+      lastBackup,
+      ...egress,
       ...(usage ? { usage } : {}),
+      ...(supabasePlan ? { supabasePlan } : {}),
+      ...(fns ? { edgeFunctions: fns.summary } : {}),
     })
     return run
   } catch (e) {
@@ -190,11 +232,81 @@ export async function runBackup(uid: string, pid: string, deps: JobDeps): Promis
   }
 }
 
-/** Deletes copies older than the plan's retention, always keeping the newest one. */
+/**
+ * Copies the project's Edge Functions next to the backup (functions/<stamp>/). A missing scope or an API error is
+ * recorded on the run and shown on the project page; the database backup stays good either way.
+ */
+async function copyFunctions(
+  uid: string,
+  pid: string,
+  runId: string,
+  started: number,
+  mgmt: { token: string; ref: string },
+  dir: string,
+  deps: JobDeps,
+): Promise<{ run: NonNullable<RunDoc['functions']>; summary: EdgeFunctionsSummary }> {
+  const now = deps.now ?? Date.now
+  const prefix = `${objectPrefix(uid, pid)}functions/${stamp(started)}/`
+  try {
+    const m = await backupFunctions({
+      token: mgmt.token,
+      ref: mgmt.ref,
+      prefix,
+      fetch: deps.fetch,
+      now,
+      log: deps.log,
+      async put(path, body, contentType) {
+        const f = join(dir, 'function.body')
+        await writeFile(f, body)
+        await deps.upload(f, path, contentType)
+      },
+    })
+    const stored = m.functions.filter((f) => f.object)
+    const failed = m.functions.length - stored.length
+    const bytes = stored.reduce((s, f) => s + (f.bytes ?? 0), 0)
+    const manifest = `${prefix}manifest.json`
+    await deps.uploadJson(manifest, m)
+    const secretsNote = m.secretsError ? (isScopeErrorText(m.secretsError) ? ' Secret names: reconnect with Supabase to allow reading them.' : ' Secret names could not be read.') : ` ${m.secrets.length} secret names (no values).`
+    await deps.access(uid, pid, { at: now(), actor: 'worker', action: 'edge functions', detail: `Copied ${stored.length} Edge Functions (code and settings) through the Supabase Management API.${secretsNote}`, bytes })
+    return {
+      run: { count: stored.length, bytes, failed, secrets: m.secrets.length, manifest },
+      summary: { at: started, runId, count: stored.length, bytes, slugs: stored.map((f) => f.slug), secrets: m.secrets, failed },
+    }
+  } catch (e) {
+    const error = isScopeError(e) ? reconnectHint('read Edge Functions') : scrub(e instanceof Error ? e.message : String(e))
+    deps.log('functions: not copied', { pid, error })
+    return { run: { count: 0, bytes: 0, failed: 0, secrets: 0, error }, summary: { at: started, runId, count: 0, bytes: 0, slugs: [], secrets: [], failed: 0, error } }
+  }
+}
+
+/**
+ * After a good backup: when this project's backups alone read more than 4 GB a month from a Supabase project on Free
+ * (or of unknown plan), email the owner once per crossing (egressMailDue). Sent whatever the report setting: it is an
+ * issue. Returns the fields to store; a failed send stores nothing, so the next backup tries again.
+ */
+export async function egressCheck(uid: string, pid: string, p: ProjectDoc, deps: JobDeps): Promise<Partial<ProjectDoc>> {
+  const e = egressEstimate(p)
+  const due = egressMailDue(p, egressAtRisk(e, p.supabasePlan), e?.monthlyBytes ?? 0, (deps.now ?? Date.now)())
+  if (!due.send) return due.fields
+  if (!deps.sendMail) return {}
+  const to = await deps.userEmail(uid)
+  if (!to) return {}
+  try {
+    await deps.sendMail(to, egressMail({ projectName: p.name, projectId: pid, estimate: e!, backupEveryDays: p.backupEveryDays, supabasePlan: p.supabasePlan ?? null, appUrl: deps.appUrl }))
+    return due.fields
+  } catch (err) {
+    deps.log('egress mail failed', { pid, error: String(err) })
+    return {}
+  }
+}
+
+const isScopeErrorText = (msg: string) => /HTTP 403/.test(msg)
+
+/** Deletes copies older than the plan's retention, always keeping the newest one (and the Edge Functions copied with them). */
 export async function prune(uid: string, pid: string, retentionDays: number, deps: JobDeps): Promise<number> {
   const now = (deps.now ?? Date.now)()
   const prefix = objectPrefix(uid, pid)
-  const names = (await deps.listObjects(prefix)).filter((n) => /\.sql\.gz$/.test(n)).sort()
+  const names = (await deps.listObjects(prefix)).filter((n) => /\.sql\.gz$/.test(n) && !n.slice(prefix.length).includes('/')).sort()
   const cutoff = stamp(now - retentionDays * 86_400_000)
   let n = 0
   for (const name of names.slice(0, -1)) {
@@ -205,6 +317,12 @@ export async function prune(uid: string, pid: string, retentionDays: number, dep
       n++
     }
   }
+  // Edge Function snapshots follow the same rule: older than the retention go, the newest always stays.
+  const fnPrefix = `${prefix}functions/`
+  const fnObjects = await deps.objectSizes(fnPrefix).catch(() => [])
+  const stamps = [...new Set(fnObjects.map((o) => o.name.slice(fnPrefix.length).split('/')[0]).filter(Boolean))].sort()
+  const old = new Set(stamps.slice(0, -1).filter((s) => s < cutoff))
+  for (const o of fnObjects) if (old.has(o.name.slice(fnPrefix.length).split('/')[0])) await deps.deleteObject(o.name)
   return n
 }
 
@@ -244,15 +362,32 @@ export async function runDrill(uid: string, pid: string, deps: JobDeps): Promise
     const actual = await sha256(file)
     if (actual !== manifest.sha256) throw new Error(`The stored copy does not match its checksum (expected ${manifest.sha256.slice(0, 12)}…, got ${actual.slice(0, 12)}…)`)
     const d = await drill({ dumpFile: file, manifest, log: deps.log })
+    // Edge Functions copied with this backup: every stored bundle must still match its SHA-256 (never executed).
+    let fnCheck: FunctionsCheck | undefined
+    if (backup.functions?.manifest) {
+      const fm = await deps.readJson<FunctionsManifest>(backup.functions.manifest)
+      fnCheck = await verifyFunctions(fm, async (path) => {
+        const f = join(dir, 'function.body')
+        await deps.download(path, f)
+        return readFile(f)
+      })
+    }
+    const fnOk = !fnCheck || fnCheck.failed.length === 0
+    const passed = d.passed && fnOk
+    const problems = [
+      ...(d.passed ? [] : [`${d.tables.filter((t) => !t.ok).length} tables did not match the manifest`]),
+      ...(fnOk ? [] : [`${fnCheck!.failed.length} Edge Function bundles did not match their checksum (${fnCheck!.failed.slice(0, 5).join(', ')})`]),
+    ]
     Object.assign(run, {
-      status: d.passed ? 'ok' : 'failed',
+      status: passed ? 'ok' : 'failed',
       finishedAt: now(),
       durationMs: now() - started,
       rows: d.restoredRows,
       tables: d.tables.length,
       serverVersion: manifest.serverVersion,
       drill: {
-        passed: d.passed,
+        passed,
+        ...(fnCheck ? { functions: fnCheck } : {}),
         backupRunId: backup.id,
         backupAt: backup.startedAt,
         tables: d.tables.slice(0, 2000),
@@ -262,17 +397,18 @@ export async function runDrill(uid: string, pid: string, deps: JobDeps): Promise
         restoreErrorCount: d.restoreErrorCount,
         scratchMajor: d.scratchMajor,
       },
-      ...(d.passed ? {} : { error: `${d.tables.filter((t) => !t.ok).length} tables did not match the manifest` }),
+      ...(passed ? {} : { error: problems.join('; ') }),
     } satisfies Partial<RunDoc>)
     await deps.saveRun(uid, pid, run)
-    await deps.access(uid, pid, { at: now(), actor: 'worker', action: 'restore drill', detail: `Restored the copy of ${new Date(backup.startedAt).toISOString().slice(0, 16).replace('T', ' ')} UTC in an isolated scratch Postgres; your database was not contacted` })
+    const fnNote = fnCheck ? `, and checked ${fnCheck.count} Edge Function bundles against their checksums` : ''
+    await deps.access(uid, pid, { at: now(), actor: 'worker', action: 'restore drill', detail: `Restored the copy of ${new Date(backup.startedAt).toISOString().slice(0, 16).replace('T', ' ')} UTC in an isolated scratch Postgres${fnNote}; your database was not contacted` })
     await deps.updateProject(uid, pid, {
       running: null,
       nextDrillAt: Math.max(project.nextDrillAt, started + project.drillEveryDays * 86_400_000 - 3_600_000),
-      lastDrill: { runId: run.id, at: started, ok: d.passed, passed: d.passed, rows: d.restoredRows, tables: d.tables.length },
+      lastDrill: { runId: run.id, at: started, ok: passed, passed, rows: d.restoredRows, tables: d.tables.length },
     })
     // A passed drill is emailed only with "Every report"; a failed one always (it needs attention).
-    if (deps.sendMail && (!d.passed || reportMode(project) === 'all')) {
+    if (deps.sendMail && (!passed || reportMode(project) === 'all')) {
       const to = await deps.userEmail(uid)
       const access = await deps.recentAccess(uid, pid, started - 7 * 86_400_000)
       if (to) await deps.sendMail(to, drillMail({ projectName: project.name, projectId: pid, run, appUrl: deps.appUrl, access })).catch((e) => deps.log('mail failed', { error: String(e) }))
