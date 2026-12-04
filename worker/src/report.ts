@@ -356,3 +356,97 @@ export function egressMail(o: { projectName: string; projectId: string; estimate
   ].join('\n')
   return { subject, html, text }
 }
+
+/** After a restore into another Supabase project: what came back, and the secrets to set. */
+export function restoreMail(o: { projectName: string; projectId: string; run: RunDoc; appUrl: string }): Mail {
+  const r = o.run.restore!
+  const url = `${o.appUrl}/app/projects/${o.projectId}`
+  const target = `${r.targetName} (${r.targetRef})`
+  const date = r.backupAt ? new Date(r.backupAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : 'the chosen copy'
+  const reason = `You get this because someone started a restore of ${o.projectName} on Liferaft.`
+  const finished = r.tables.length > 0
+  const secretsLine = r.secrets.length ? `Set these Edge Function secrets in ${r.targetName} (Edge Functions › Secrets): ${r.secrets.join(', ')}. Liferaft never stores their values.` : ''
+  const fnText = `${fmt(r.functions.deployed)} ${r.functions.deployed === 1 ? 'function' : 'functions'}`
+  if (o.run.status === 'ok') {
+    const subject = `Restored copy of ${date} into ${r.targetName}: ${fmt(r.restoredRows)} rows, ${fmt(r.files.uploaded)} files, ${fnText}`
+    const todo = [
+      ...(r.secrets.length ? [`Set these Edge Function secrets in ${esc(r.targetName)} (Edge Functions › Secrets): <b>${esc(r.secrets.join(', '))}</b>. Liferaft never stores their values.`] : []),
+      'Point your app at the new project’s URL and API keys.',
+    ]
+    const html = layout({
+      subject,
+      preheader: `${fmt(r.restoredRows)} rows restored into ${target}.`,
+      tone: 'ok',
+      status: 'Restore done',
+      heading: `${o.projectName} is restored into ${r.targetName}.`,
+      blocks: [
+        p(`Your copy of ${esc(o.projectName)} from ${esc(when(r.backupAt))} is now in <b>${esc(target)}</b>. We counted every table there: all match the copy.`),
+        facts([
+          ['Rows', `${fmt(r.restoredRows)} in ${fmt(r.tables.length)} tables`],
+          ['Storage files', `${fmt(r.files.uploaded)} uploaded`],
+          ['Edge Functions', `${fmt(r.functions.deployed)} deployed`],
+          ['Took', dur(o.run.durationMs ?? 0)],
+        ]),
+        steps(todo),
+        ...r.notes.map((n) => p(esc(n), `font-size:14px;color:${C.soft};`)),
+      ],
+      button: { label: 'See every table', url },
+      reason,
+    })
+    const text = [
+      `${o.projectName} is restored into ${target}.`,
+      '',
+      `Copy: ${when(r.backupAt)}`,
+      `Rows: ${fmt(r.restoredRows)} in ${r.tables.length} tables, all matching`,
+      `Storage files: ${r.files.uploaded} uploaded`,
+      `Edge Functions: ${r.functions.deployed} deployed`,
+      ...(secretsLine ? ['', secretsLine] : []),
+      ...r.notes.map((n) => `Note: ${n}`),
+      '',
+      `See every table: ${url}`,
+      '',
+      reason,
+      FOOT,
+    ].join('\n')
+    return { subject, html, text }
+  }
+  const bad = r.tables.filter((t) => !t.ok)
+  const subject = `Action needed: restore into ${r.targetName} ${finished ? 'is not complete' : 'did not finish'} (${o.projectName})`
+  const heading = finished ? `The restore into ${r.targetName} is not complete.` : `The restore into ${r.targetName} did not run to the end.`
+  const html = layout({
+    subject,
+    preheader: o.run.error ?? 'The restore needs a look.',
+    tone: 'bad',
+    status: 'Needs attention',
+    heading,
+    blocks: [
+      p(esc(o.run.error ?? 'The restore stopped.')),
+      ...(bad.length ? [p('Tables that differ:', `font-size:13px;font-weight:700;letter-spacing:0.6px;text-transform:uppercase;color:${C.soft};margin:6px 0 8px;`), problemTables(bad)] : []),
+      ...r.notes.map((n) => p(esc(n), `font-size:14px;color:${C.soft};`)),
+      ...(r.restoreErrors.length
+        ? [`<p style="margin:0 0 18px;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;background:${C.paper};border-radius:10px;padding:10px 12px;color:${C.ink};word-break:break-all;overflow-wrap:anywhere;">${esc(r.restoreErrors[0])}</p>`]
+        : []),
+      steps(
+        finished
+          ? ['Open the project page to see every table.', 'Reply to this email and we will look at it with you. Your Liferaft copies and your original project are not changed.']
+          : ['Fix what the message says, then start the restore again from the project page.', 'Your Liferaft copies and your original project are not changed.'],
+      ),
+    ],
+    button: { label: 'Open the project', url },
+    reason,
+  })
+  const text = [
+    `ACTION NEEDED: ${heading}`,
+    '',
+    o.run.error ?? '',
+    ...bad.slice(0, 8).map((t) => `- ${t.schema}.${t.name}: ${fmt(t.expected)} in the copy, ${t.restored === null ? 'none' : fmt(t.restored)} restored`),
+    ...r.notes.map((n) => `Note: ${n}`),
+    ...(secretsLine ? ['', secretsLine] : []),
+    '',
+    `Open the project: ${url}`,
+    '',
+    reason,
+    FOOT,
+  ].join('\n')
+  return { subject, html, text }
+}

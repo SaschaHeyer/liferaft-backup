@@ -159,3 +159,117 @@ export async function verifyFunctions(manifest: FunctionsManifest, read: (object
   }
   return { count: stored.length, intact: stored.length - failed.length, failed }
 }
+
+// ---------------------------------------------------------------- restore: deploy a stored function elsewhere
+
+export interface FunctionSource {
+  /** relative to the common directory of all files, e.g. "hello/index.ts" */
+  entrypoint: string
+  importMap?: string
+  files: { path: string; body: Buffer }[]
+}
+
+function headerParam(h: string, name: string): string | undefined {
+  const star = new RegExp(`(?:^|;)\\s*${name}\\*=([^;]+)`, 'i').exec(h)
+  if (star) {
+    const v = star[1].trim()
+    const i = v.indexOf("'", v.indexOf("'") + 1)
+    try {
+      return decodeURIComponent(v.slice(i + 1))
+    } catch {
+      return undefined
+    }
+  }
+  const q = new RegExp(`(?:^|;)\\s*${name}="((?:[^"\\\\]|\\\\.)*)"`, 'i').exec(h)
+  if (q) return q[1].replaceAll('\\"', '"')
+  return new RegExp(`(?:^|;)\\s*${name}=([^;\\s]+)`, 'i').exec(h)?.[1]
+}
+
+/** Splits a multipart/form-data body into its parts (header names lower-cased). */
+export function multipartParts(body: Buffer, contentType: string): { headers: Record<string, string>; body: Buffer }[] {
+  const boundary = /boundary="?([^";]+)"?/i.exec(contentType)?.[1]
+  if (!boundary) throw new Error('multipart body without a boundary')
+  const delim = Buffer.from(`--${boundary}`)
+  const next = Buffer.from(`\r\n--${boundary}`)
+  const parts: { headers: Record<string, string>; body: Buffer }[] = []
+  let at = body.indexOf(delim)
+  while (at >= 0) {
+    let start = at + delim.length
+    if (body[start] === 45 && body[start + 1] === 45) break // the closing --boundary--
+    if (body[start] === 13 && body[start + 1] === 10) start += 2
+    const sep = body.indexOf('\r\n\r\n', start)
+    if (sep < 0) throw new Error('multipart part without headers')
+    const end = body.indexOf(next, sep + 4)
+    if (end < 0) throw new Error('multipart body without a closing boundary')
+    const headers: Record<string, string> = {}
+    for (const line of body.subarray(start, sep).toString('utf8').split('\r\n')) {
+      const i = line.indexOf(':')
+      if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim()
+    }
+    parts.push({ headers, body: body.subarray(sep + 4, end) })
+    at = end + 2
+  }
+  return parts
+}
+
+const stripFileUrl = (p: string) => (p.startsWith('file://') ? decodeURIComponent(new URL(p).pathname) : p).replaceAll('\\', '/')
+
+/**
+ * The source files of a stored multipart body, with paths relative to their common directory (so relative imports
+ * such as ../_shared/cors.ts keep working) and the entrypoint on the same base.
+ */
+export function functionSource(body: Buffer, contentType: string, fn: Pick<FunctionEntry, 'entrypoint_path' | 'import_map_path'>): FunctionSource {
+  let meta: { deno2_entrypoint_path?: string; entrypoint_path?: string } = {}
+  const raw: { path: string; body: Buffer }[] = []
+  for (const part of multipartParts(body, contentType)) {
+    const cd = part.headers['content-disposition'] ?? ''
+    const path = part.headers['supabase-path'] || headerParam(cd, 'filename')
+    if (path) raw.push({ path: stripFileUrl(path), body: part.body })
+    else if (headerParam(cd, 'name') === 'metadata') meta = JSON.parse(part.body.toString('utf8') || '{}')
+  }
+  if (!raw.length) throw new Error('the stored function has no source files')
+  const entry = stripFileUrl(meta.deno2_entrypoint_path || meta.entrypoint_path || fn.entrypoint_path || raw[0].path)
+  const importMap = fn.import_map_path ? stripFileUrl(fn.import_map_path) : undefined
+  const dirs = [...raw.map((f) => f.path), entry].map((p) => p.split('/').slice(0, -1))
+  let common = dirs[0]
+  for (const d of dirs) {
+    let i = 0
+    while (i < common.length && i < d.length && common[i] === d[i]) i++
+    common = common.slice(0, i)
+  }
+  const rel = (p: string) => {
+    const out = p.split('/').slice(common.length).join('/')
+    if (!out || out.split('/').includes('..')) throw new Error(`unexpected path in the stored function: ${p}`)
+    return out
+  }
+  const im = importMap && raw.some((f) => f.path === importMap) ? rel(importMap) : undefined
+  return { entrypoint: rel(entry), ...(im ? { importMap: im } : {}), files: raw.map((f) => ({ path: rel(f.path), body: f.body })) }
+}
+
+/**
+ * Deploys a stored function into another project. Source files go through POST /functions/deploy (multipart, as
+ * `supabase functions deploy --use-api` does); an eszip bundle through POST /functions, the endpoint that takes
+ * eszip. Needs edge_functions:write.
+ */
+export async function deployFunction(o: { token: string; ref: string; fn: FunctionEntry; body: Buffer; fetch?: Fetch }): Promise<RemoteFunction> {
+  const f = o.fetch ?? fetch
+  const { fn } = o
+  if (!SLUG.test(fn.slug)) throw new Error(`unexpected slug ${fn.slug}`)
+  const ct = fn.contentType ?? ''
+  if (/^multipart\//i.test(ct)) {
+    const src = functionSource(o.body, ct, fn)
+    const form = new FormData()
+    form.append('metadata', JSON.stringify({ entrypoint_path: src.entrypoint, ...(src.importMap ? { import_map_path: src.importMap } : {}), verify_jwt: fn.verify_jwt ?? true, name: fn.name }))
+    for (const file of src.files) form.append('file', new Blob([new Uint8Array(file.body)]), file.path)
+    return call<RemoteFunction>(f, `/v1/projects/${enc(o.ref)}/functions/deploy?slug=${enc(fn.slug)}`, { method: 'POST', headers: bearer(o.token), body: form }, `deploy of function ${fn.slug}`)
+  }
+  const q = new URLSearchParams({ slug: fn.slug, name: fn.name, verify_jwt: String(fn.verify_jwt ?? true) })
+  if (fn.entrypoint_path) q.set('entrypoint_path', fn.entrypoint_path)
+  if (fn.import_map_path) q.set('import_map_path', fn.import_map_path)
+  return call<RemoteFunction>(
+    f,
+    `/v1/projects/${enc(o.ref)}/functions?${q}`,
+    { method: 'POST', headers: { ...bearer(o.token), 'content-type': 'application/vnd.denoland.eszip' }, body: new Uint8Array(o.body) },
+    `deploy of function ${fn.slug}`,
+  )
+}

@@ -101,7 +101,7 @@ export interface ProjectDoc {
   egressWarnedBytes?: number
   /** true while the estimate is above the threshold and that crossing was emailed; cleared when it drops below */
   egressOver?: boolean
-  running: { kind: 'backup' | 'drill'; since: number } | null
+  running: { kind: 'backup' | 'drill' | 'restore'; since: number } | null
 }
 
 export interface EdgeFunctionsSummary {
@@ -143,11 +143,13 @@ export interface ProjectSecret {
   storageKeyEnc?: string
   /** https://<ref>.supabase.co */
   projectUrl?: string
+  /** A restore the dashboard asked for, picked up (and cleared) by the worker in mode restore */
+  restore?: RestoreRequest | null
 }
 
 export interface RunDoc {
   id: string
-  kind: 'backup' | 'drill'
+  kind: 'backup' | 'drill' | 'restore'
   status: 'running' | 'ok' | 'failed'
   startedAt: number
   finishedAt?: number
@@ -180,7 +182,46 @@ export interface RunDoc {
     restoreErrorCount: number
     scratchMajor: number
   }
+  /** restore: a copy restored into another Supabase project */
+  restore?: RestoreReport
   error?: string
+}
+
+/** Written by the API when someone starts a restore; the worker reads it once and clears it. */
+export interface RestoreRequest {
+  /** the run doc the API created (status running) */
+  runId: string
+  /** the backup to restore */
+  backupRunId: string
+  /** target project ref and name */
+  ref: string
+  name: string
+  /** KMS ciphertext of the refresh token of the authorization that reaches the target */
+  refreshEnc: string
+  /** email of whoever started it */
+  by: string
+  at: number
+}
+
+export interface RestoreReport {
+  targetRef: string
+  targetName: string
+  backupRunId: string
+  backupAt: number
+  /** every table compared on the target after the restore */
+  passed: boolean
+  tables: DrillTable[]
+  expectedRows: number
+  restoredRows: number
+  restoreErrors: string[]
+  restoreErrorCount: number
+  /** Storage files: listed in the copy, available in Liferaft's bucket, uploaded to the target */
+  files: { listed: number; available: number; uploaded: number; failed: number }
+  functions: { stored: number; deployed: number; failed: string[]; error?: string }
+  /** secret names to set on the target (never values) */
+  secrets: string[]
+  /** where the step that could not run says why (e.g. a missing permission) */
+  notes: string[]
 }
 
 export interface AccessEntry {

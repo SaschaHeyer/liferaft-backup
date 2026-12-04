@@ -37,6 +37,8 @@ export interface JobDeps {
   updateSecret(pid: string, fields: Partial<ProjectSecret>): Promise<void>
   saveRun(uid: string, pid: string, run: RunDoc): Promise<void>
   latestBackup(uid: string, pid: string): Promise<RunDoc | null>
+  /** One run by id (restore reads the backup it restores) */
+  getRun?(uid: string, pid: string, runId: string): Promise<RunDoc | null>
   access(uid: string, pid: string, e: AccessEntry): Promise<void>
   recentAccess(uid: string, pid: string, sinceMs: number): Promise<AccessEntry[]>
   decrypt(ciphertext: string): Promise<string>

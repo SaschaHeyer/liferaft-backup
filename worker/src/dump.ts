@@ -71,6 +71,7 @@ export async function dumpDatabase(o: DumpOptions): Promise<DumpResult> {
       log('dump: no exported snapshot (pooler in transaction mode?); counts are taken just before the dump')
     }
     const tables = await countRows(client, await listTables(client))
+    const extensions = (await client.query<{ name: string; schema: string }>(`select e.extname as name, n.nspname as schema from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname <> 'plpgsql' order by 1`)).rows
 
     const hash = createHash('sha256')
     let bytes = 0
@@ -111,6 +112,7 @@ export async function dumpDatabase(o: DumpOptions): Promise<DumpResult> {
       consistent: snapshot !== null,
       excludedSchemas: EXCLUDED_SCHEMAS,
       tables,
+      extensions,
       totalRows: tables.reduce((s, t) => s + t.rows, 0),
       bytes,
       rawBytes,

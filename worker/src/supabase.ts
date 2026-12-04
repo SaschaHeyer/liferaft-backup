@@ -116,6 +116,25 @@ export async function deleteLoginRole(token: string, ref: string, role: string, 
   await query(token, ref, `drop role if exists ${role};`, f, 'login role delete')
 }
 
+/**
+ * A temporary login role that can write, for a restore target: the one `supabase db push` uses
+ * (POST /v1/projects/{ref}/cli/login-role {"read_only": false}, scope database:write). It acts as the project's
+ * postgres role; Liferaft also says SET ROLE postgres so everything it creates is owned by postgres, as in the dashboard.
+ */
+export function createWriteLoginRole(token: string, ref: string, f: Fetch = fetch): Promise<LoginRole> {
+  return call<LoginRole>(
+    f,
+    `/v1/projects/${encodeURIComponent(ref)}/cli/login-role`,
+    { method: 'POST', headers: { ...bearer(token), 'content-type': 'application/json' }, body: JSON.stringify({ read_only: false }) },
+    'login role',
+  )
+}
+
+/** Drops the temporary login roles of a project again (DELETE /v1/projects/{ref}/cli/login-role). */
+export async function deleteWriteLoginRoles(token: string, ref: string, f: Fetch = fetch): Promise<void> {
+  await call(f, `/v1/projects/${encodeURIComponent(ref)}/cli/login-role`, { method: 'DELETE', headers: bearer(token) }, 'login role delete')
+}
+
 export interface PoolerConfig {
   database_type?: string
   db_host: string

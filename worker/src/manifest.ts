@@ -40,6 +40,8 @@ export interface Manifest {
   consistent: boolean
   excludedSchemas: string[]
   tables: TableCount[]
+  /** Extensions of the source (not plpgsql), so a restore into a new project can create them first. Missing on older copies. */
+  extensions?: { name: string; schema: string }[]
   totalRows: number
   /** of the .sql.gz file */
   bytes: number

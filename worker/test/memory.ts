@@ -42,6 +42,9 @@ export function memoryDeps(bucketDir: string, extra: Partial<JobDeps> = {}) {
     async latestBackup(uid, pid) {
       return (runs.get(k(uid, pid)) ?? []).filter((r) => r.kind === 'backup' && r.status === 'ok').sort((a, b) => b.startedAt - a.startedAt)[0] ?? null
     },
+    async getRun(uid, pid, runId) {
+      return structuredClone((runs.get(k(uid, pid)) ?? []).find((r) => r.id === runId) ?? null)
+    },
     async access(uid, pid, e) {
       access.set(k(uid, pid), [...(access.get(k(uid, pid)) ?? []), e])
     },

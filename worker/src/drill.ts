@@ -4,7 +4,7 @@ import { createGunzip } from 'node:zlib'
 import pg from 'pg'
 import { qualified, tableKey, type Manifest } from './manifest.js'
 import { run } from './pgbin.js'
-import { startScratch } from './scratch.js'
+import { startScratch, type Scratch } from './scratch.js'
 
 export interface DrillTable {
   schema: string
@@ -51,25 +51,36 @@ const EXTENSIONS = ['uuid-ossp', 'pgcrypto', 'citext', 'pg_trgm', 'hstore', 'una
  * Restores a dump into a throwaway Postgres of the same major and compares every table's row count with the manifest.
  * The drill passes when every table in the manifest exists again with exactly the same number of rows.
  */
+/** psql's ERROR lines, without the input position. */
+export const psqlErrors = (stderr: string) => stderr.split('\n').filter((l) => /ERROR:/.test(l))
+export const cleanError = (l: string) => l.replace(/^psql:[^:]*:\d+: /, '').slice(0, 300)
+
+/**
+ * Loads a dump into a new database "drill" of the scratch server, after the Supabase roles and schemas a fresh
+ * project has. Returns a connected client (the caller ends it) and psql's error lines.
+ */
+export async function loadIntoScratch(s: Scratch, dumpFile: string): Promise<{ client: pg.Client; errors: string[]; env: Record<string, string | undefined> }> {
+  const admin = new pg.Client(s.client)
+  await admin.connect()
+  await admin.query('create database drill')
+  await admin.end()
+  const client = new pg.Client({ ...s.client, database: 'drill' })
+  await client.connect()
+  await client.query(PRELUDE)
+  for (const e of EXTENSIONS) await client.query(`create extension if not exists "${e}" with schema extensions`).catch(() => undefined)
+  const env = { ...process.env, ...s.env, PGDATABASE: 'drill' }
+  const res = await run(join(s.bin, 'psql'), ['-X', '-q', '-v', 'ON_ERROR_STOP=0', '-f', '-'], { env, input: createReadStream(dumpFile).pipe(createGunzip()) })
+  return { client, errors: psqlErrors(res.stderr), env }
+}
+
 export async function drill(o: { dumpFile: string; manifest: Manifest; log?: (m: string, e?: Record<string, unknown>) => void }): Promise<DrillResult> {
   const log = o.log ?? (() => {})
   const started = Date.now()
   const major = Math.floor(o.manifest.serverVersionNum / 10000)
   const s = await startScratch(major, log)
   try {
-    const admin = new pg.Client(s.client)
-    await admin.connect()
-    await admin.query('create database drill')
-    await admin.end()
-    const client = new pg.Client({ ...s.client, database: 'drill' })
-    await client.connect()
+    const { client, errors } = await loadIntoScratch(s, o.dumpFile)
     try {
-      await client.query(PRELUDE)
-      for (const e of EXTENSIONS) await client.query(`create extension if not exists "${e}" with schema extensions`).catch(() => undefined)
-
-      const env = { ...process.env, ...s.env, PGDATABASE: 'drill' }
-      const res = await run(join(s.bin, 'psql'), ['-X', '-q', '-v', 'ON_ERROR_STOP=0', '-f', '-'], { env, input: createReadStream(o.dumpFile).pipe(createGunzip()) })
-      const errors = res.stderr.split('\n').filter((l) => /ERROR:/.test(l))
       log('drill: restored', { errors: errors.length })
 
       const existing = new Set(
@@ -90,7 +101,7 @@ export async function drill(o: { dumpFile: string; manifest: Manifest; log?: (m:
         tables,
         expectedRows: o.manifest.totalRows,
         restoredRows: tables.reduce((n, t) => n + (t.restored ?? 0), 0),
-        restoreErrors: errors.slice(0, 20).map((l) => l.replace(/^psql:<stdin>:\d+: /, '').slice(0, 300)),
+        restoreErrors: errors.slice(0, 20).map(cleanError),
         restoreErrorCount: errors.length,
         scratchMajor: s.major,
         durationMs: Date.now() - started,
