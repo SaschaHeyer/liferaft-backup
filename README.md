@@ -46,11 +46,17 @@ throwaway Postgres and counts every row again.
 | --- | --- | --- |
 | Dump with exact row counts and a checksum | Yes | Yes |
 | Restore drill into a throwaway Postgres | Every week, automatically | When you run `liferaft drill` |
-| Schedule | Daily (weekly on Free) | Whatever you set up with cron or CI |
+| Schedule | Daily or weekly per project (weekly on Free) | Whatever you set up with cron or CI |
 | Off-site storage | Encrypted, outside Supabase, kept 7 / 30 / 90 days | Wherever you put the file |
 | Email alerts and drill reports | Yes | Exit code 1 when a drill fails |
 | Dashboard and access log | Yes, every connection and download listed | No |
 | Storage bucket files | Copied on Solo and Agency | Library function only (`copyStorageFiles`) |
+| Edge Functions | Code, settings and secret names copied on Solo and Agency, checked in every drill (secret values are never stored) | Library function only (`backupFunctions`, `verifyFunctions`) |
+| Restore into another Supabase project | Solo and Agency: into an empty project, row counts checked on the target | Library only (`runRestore`) |
+| Staging copy with personal data masked | Agency: emails, names and free text masked before anything reaches the target | Library only (`suggestMask`, `maskScratch`) |
+| Pause guard | Every plan: an email when Supabase pauses the project or it stops answering | No |
+| pg_cron monitor | Solo and Agency: an email when a scheduled job fails or doesn't run | Library only (`parseSchedule`, `readCron`) |
+| Egress estimate | How much each backup reads out of Supabase per month, with a heads-up email | No |
 | Connect | SQL role, or one click with Supabase OAuth | SQL role |
 | Price | Free for 1 project; Solo $9/month (5 projects), Agency $29/month (30 projects). [Pricing](https://liferaftbackups.com/pricing) | Free |
 
@@ -134,6 +140,16 @@ PASSED: 6,141 rows. All of them came back. (0.9 s)
    roles and common extensions, restores the dump and counts every table again. Passes only when every table matches.
 4. **Storage files (library).** `copyStorageFiles` walks every bucket through the Storage API and copies new or changed
    objects (same size and etag are skipped).
+5. **Edge Functions (library).** `backupFunctions` downloads every function's bundle and settings through the
+   Management API, records the names of your own secrets (never the values) and a sha256 per bundle; `verifyFunctions`
+   checks those copies in the drill.
+6. **Restore into a project (library).** `runRestore` loads a copy into another, empty Supabase project: schema, data,
+   `auth` users, Storage files and functions, then counts every table on the target. It refuses a project that already
+   has data.
+7. **Staging copies (library).** `suggestMask` proposes a mask per column (email, name, redact, null, keep) and
+   `maskScratch` applies it in the throwaway Postgres, so the staging project never sees the real values.
+8. **pg_cron (library).** `readCron` reads `cron.job` and its recent runs, `parseSchedule` and `nextFire` work out when
+   each job should have run, so failed and missed jobs show up.
 
 The worker also exports the Supabase Management API helpers (OAuth token refresh, temporary login roles, pooler lookup)
 and `runBackup` / `runDrill`, which run a whole job against the storage and key services you pass in (`JobDeps`;
